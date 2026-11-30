@@ -658,6 +658,23 @@ class ParadigmStore:
                 results.extend(technical_evidence_from_dict(json.loads(row[0])) for row in rows)
         return results
 
+    def load_paper_author_receipts(self, fingerprints):
+        """Read source-owned author metadata, rather than editing a saved route."""
+        from paradigms.models import EvidenceType
+        from paradigms.paper_author_gate import OPENALEX_AUTHORSHIP, openalex_authorship
+        keys = list(dict.fromkeys(fingerprints))
+        receipts = {}
+        with self._connect() as conn:
+            for offset in range(0, len(keys), 500):
+                group = keys[offset:offset + 500]
+                rows = conn.execute("SELECT fingerprint, source_signature, source_payload_json FROM origin_research_state WHERE fingerprint IN (" + ",".join("?" for _ in group) + ")", group)
+                for fingerprint, revision, payload in rows:
+                    origin = technical_evidence_from_dict(json.loads(payload))
+                    if origin.evidence_type == EvidenceType.PRIMARY_PAPER:
+                        if OPENALEX_AUTHORSHIP in origin.raw or origin.source == "openalex":
+                            receipts[(fingerprint, revision)] = openalex_authorship(origin)
+        return receipts
+
     def prepare_report(
         self, candidates: list[ParadigmCandidate]
     ) -> list[ParadigmCandidate]:

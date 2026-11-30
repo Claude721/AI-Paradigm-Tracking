@@ -73,16 +73,19 @@ class ParadigmOrchestrator:
             stage_cache=self.store.campaigns,
             bounded=True,
         )
+        from paradigms.paper_author_gate import PaperAuthorGate
+        self.paper_author_gate = PaperAuthorGate(self.store.campaigns) if config.PARADIGM_PAPER_AUTHOR_GATE_ENABLED else None
         self.analyzer = ParadigmAnalyzer(
             enable_batch_prefilter=config.PARADIGM_ORIGIN_PREFILTER_ENABLED,
             technical_report_mechanism_slice=(
                 config.PARADIGM_TECHNICAL_REPORT_MECHANISM_SLICE
             ),
             stage_cache=self.store.campaigns,
+            paper_author_gate=self.paper_author_gate,
         )
         self.enricher = EvidenceEnricher(budget_store=self.store.provider_budgets)
         self.enricher.allow_partial_sources = True
-        self.synthesizer = ParadigmSynthesizer(allow_partial_sources=True)
+        self.synthesizer = ParadigmSynthesizer(allow_partial_sources=True, paper_author_gate=self.paper_author_gate)
         self.trajectory = ResearcherTrajectoryAnalyzer(stage_cache=self.store.campaigns)
         self.deep_concurrency = config.PARADIGM_DEEP_CONCURRENCY
         # 由统一入口在邮件成功后再登记交付，避免“数据库显示已交付但邮件失败”。
@@ -100,6 +103,8 @@ class ParadigmOrchestrator:
                 stage.allow_partial_sources = allow_partial
 
     async def run(self, *, reference_time: datetime | None = None, resume_only: bool = False) -> dict:
+        if gate := getattr(self, "paper_author_gate", None):
+            gate.reset()
         active = self.store.campaigns.active()
         if active and getattr(self, "delivery_contract_version", None) in {4, 5}:
             active = self.store.campaigns.upgrade_execution_contract(
@@ -481,6 +486,8 @@ class ParadigmOrchestrator:
                         stats["publication_date_resolution"] = {"status": "failed", "error": type(exc).__name__}
                 stats["origin_selection"] = origin_selection_summary(batch.origins, selected)
                 stats["origin_selection"]["qualification"] = stats.get("origin_scope_qualification", {})
+                if "paper_author_selection" in stats:
+                    stats["origin_selection"]["paper_author_selection"] = stats["paper_author_selection"]
         with self.store.transaction():
             # Persist the downstream campaign snapshot before the upstream
             # discovery records are acknowledged. A crash commits both or none.
@@ -740,7 +747,8 @@ class ParadigmOrchestrator:
         execution_deferred_candidates = service["execution_deferred_candidates"]
         input_deferred_candidates = service["input_deferred_candidates"]
         focus_deferred_candidates = service.get("focus_deferred_candidates", [])
-        stats["candidate_focus_watch_count"] = len(focus_deferred_candidates)
+        author_deferred = set(stats.get("paper_author_deferred_routes", []))
+        stats["candidate_focus_watch_count"] = sum(item.key not in author_deferred for item in focus_deferred_candidates)
         stats["candidate_focus_failure_count"] = service.get("focus_failure_count", 0)
         deferred_candidates = [
             *safety_deferred_candidates,
@@ -1252,12 +1260,17 @@ class ParadigmOrchestrator:
         from database.origin_state import source_signature
         from paradigms.delivery_policy import bounded_origins
         limit = config.PARADIGM_RESEARCH_ORIGIN_LIMIT
-        pool = bounded_origins(origins, limit=limit * 4, reference_time=research_now(),
-            days=self.high_signal_discovery_lookback_days, ordinary_days=self.ordinary_discovery_lookback_days)
+        gate = getattr(self, "paper_author_gate", None)
+        pool_options = dict(reference_time=research_now(), days=self.high_signal_discovery_lookback_days,
+                            ordinary_days=self.ordinary_discovery_lookback_days,
+                            include_recent_arxiv_revisions=bool(gate))
+        pool = bounded_origins(origins, limit=limit * 4, **pool_options)
         # A current event may concern a much older origin. It must reach the
         # pre-research selector even outside the ordinary acquisition window.
         pool = list({item.fingerprint: item for item in
             [*(item for item in origins if item.raw.get("event_recall_key")), *pool]}.values())
+        if gate:
+            pool, stats["paper_author_selection"] = await self._paper_review_scope(pool, deadline, phase="selection", request_limit=48)
         decisions = {}
         prefetch = getattr(self.analyzer, "prefetch_origin_eligibility", None)
         can_screen = getattr(self.analyzer, "enable_batch_prefilter", False) and callable(prefetch)
@@ -1292,9 +1305,7 @@ class ParadigmOrchestrator:
                  or decisions.get(item.fingerprint, ("", ""))[0] == "full_review"]
         known_keys = {item.fingerprint for item in known}
         unknown = [item for item in eligible if item.fingerprint not in known_keys]
-        regular = bounded_origins([*known] if can_screen else eligible, limit=limit,
-            reference_time=research_now(), days=self.high_signal_discovery_lookback_days,
-            ordinary_days=self.ordinary_discovery_lookback_days)
+        regular = bounded_origins([*known] if can_screen else eligible, limit=limit, **pool_options)
         if can_screen and len(regular) < limit:
             regular.extend(unknown[:limit - len(regular)])
         event_origins = [item for item in eligible if item.raw.get("event_recall_key")]
@@ -1310,17 +1321,52 @@ class ParadigmOrchestrator:
             "unknown": len(ordinary) - len(decisions), "enabled": bool(can_screen)}
         return selected
 
+    async def _paper_review_scope(self, evidence, deadline, *, phase, request_limit=None):
+        gate = getattr(self, "paper_author_gate", None)
+        if not gate:
+            return evidence, {}
+        await gate.check(evidence, deadline, request_limit=request_limit)
+        admitted, counts, deferred = [], {}, []
+        for item in evidence:
+            result = gate.result(item)
+            status = result["status"]
+            counts[status] = counts.get(status, 0) + 1
+            if gate.admits(item):
+                admitted.append(item)
+            else:
+                deferred.append({"fingerprint": item.fingerprint, "url": item.url, "status": status,
+                                 "reason": result.get("reason", "")})
+        if deferred:
+            run_audit.event("paper_author_" + phase, "deferred",
+                f"{len(deferred)} 篇未取得工作绑定的关键作者凭据；未送模型。{counts}")
+        return admitted, {"counts": counts, "deferred": deferred}
+
     async def _focus_before_deep(self, candidates, supporting, deadline, stats, *, persist=True):
         """Also cover historical pending/refresh work, not only new discovery.
 
         Park an opportunity without forging a final Rubric, execution failure,
         budget receipt or completed deep study. A later event can wake it.
         """
+        identity_deferred = []
+        gate = getattr(self, "paper_author_gate", None)
+        if gate and candidates:
+            inputs = [item for candidate in candidates for item in gate.review_inputs(candidate)
+                      if item.evidence_type == EvidenceType.PRIMARY_PAPER]
+            _, audit = await self._paper_review_scope(inputs, deadline, phase="deep" if persist else "refresh")
+            healthy = []
+            for candidate in candidates:
+                (healthy if gate.route_ready(candidate) else identity_deferred).append(candidate)
+            candidates = healthy
+            if audit.get("deferred"):
+                stats.setdefault("paper_author_rechecks", []).append(audit)
+                if persist:
+                    stats.setdefault("paper_author_deferred_routes", []).extend(item.key for item in identity_deferred)
         if not config.PARADIGM_RESEARCH_FOCUS_ENABLED or not candidates:
-            return candidates, [], []
+            return candidates, identity_deferred, []
         from paradigms.research_focus import assess_candidates, admitted, receipt_current
         origins = {item.fingerprint: copy.deepcopy(item) for candidate in candidates
-            for item in candidate.evidence if item.evidence_type in ORIGIN_EVIDENCE_TYPES
+            for item in (gate.model_inputs(candidate) if gate else candidate.evidence)
+            if item.evidence_type in ORIGIN_EVIDENCE_TYPES
             and (not receipt_current(item) or item.raw["research_focus"].get("decision") != "research")}
         if origins:
             prefetch = getattr(self.analyzer, "prefetch_origin_eligibility", None)
@@ -1338,12 +1384,15 @@ class ParadigmOrchestrator:
             # Preserve the real route, its positive association receipts and
             # all retained evidence. A title-only proxy loses that identity.
             progress = copy.deepcopy(candidates)
+            if gate:
+                for item in progress:
+                    gate.project(item)
             outcomes = await assess_candidates(progress, supporting, enricher=self.enricher,
                 analyzer=self.analyzer, deadline=deadline, stats=focus_stats)
             stats.setdefault("research_focus_rechecks", []).append(focus_stats["research_focus"])
         else:
-            return candidates, [], []
-        kept, watched, failed = [], [], []
+            return candidates, identity_deferred, []
+        kept, watched, failed = [], identity_deferred, []
         for candidate, updated, outcome in zip(candidates, progress, outcomes, strict=True):
             try:
                 if outcome == "pending":
@@ -1356,6 +1405,7 @@ class ParadigmOrchestrator:
                     # Refresh owns this in-memory copy. Preserve its updates
                     # for unchanged/watch snapshots without touching history.
                     candidate.evidence = updated.evidence
+                    candidate.excluded_evidence = updated.excluded_evidence
                     candidate.community_search_receipts = updated.community_search_receipts
                     candidate.community_coverage = updated.community_coverage
                     candidate.direction_context = updated.direction_context
@@ -1572,6 +1622,17 @@ class ParadigmOrchestrator:
             )
             visit_started = monotonic()
             if stage == "origin":
+                if getattr(self, "paper_author_gate", None):
+                    check_size = max(config.PARADIGM_ANALYSIS_BATCH_SIZE, config.PARADIGM_ORIGIN_PREFILTER_BATCH_SIZE * 2)
+                    pending = list(islice(origin_queues[lane], check_size))
+                    _, author_audit = await self._paper_review_scope(pending, visit_deadline, phase="origin_visit")
+                    if author_audit["deferred"]:
+                        denied = {row["fingerprint"] for row in author_audit["deferred"]}
+                        origin_queues[lane] = deque(item for item in origin_queues[lane] if item.fingerprint not in denied)
+                        stats.setdefault("paper_author_rechecks", []).append(author_audit)
+                        if not origin_queues[lane] or all(item.fingerprint in denied for item in pending):
+                            scheduler.account(lane, visit_started, stage=stage)
+                            continue
                 # Eligibility batching is independent of the small full-review
                 # visit. Interleaved protected origins must not force every
                 # ordinary qualification request down to ~4-6 records.
@@ -1581,7 +1642,8 @@ class ParadigmOrchestrator:
                         and callable(prefetch)):
                     lookahead = list(islice(origin_queues[lane], config.PARADIGM_ORIGIN_PREFILTER_BATCH_SIZE * 2))
                     needs_eligibility = lambda item: _should_prefilter_origin(item) and item.raw.get("origin_eligibility_decision") not in {"full_review", "screen_out"}
-                    ordinary = ([item for item in lookahead if needs_eligibility(item)][:config.PARADIGM_ORIGIN_PREFILTER_BATCH_SIZE]
+                    gate = getattr(self, "paper_author_gate", None)
+                    ordinary = ([item for item in lookahead if needs_eligibility(item) and (not gate or gate.admits(item))][:config.PARADIGM_ORIGIN_PREFILTER_BATCH_SIZE]
                                 if any(needs_eligibility(item) for item in lookahead[:config.PARADIGM_ANALYSIS_BATCH_SIZE]) else [])
                     if ordinary:
                         try:
@@ -1605,6 +1667,12 @@ class ParadigmOrchestrator:
                         len(origin_queues[lane]), batch_size
                     ))
                 ]
+                if gate := getattr(self, "paper_author_gate", None):
+                    # Removing deferred lookahead entries must not promote
+                    # unvisited papers straight into a paid extraction batch.
+                    ready = [item for item in group if gate.admits(item)]
+                    origin_queues[lane].extendleft(reversed([item for item in group if not gate.admits(item)]))
+                    group = ready
                 committed_keys = set()
                 before_progress = {item.fingerprint: len(item.raw.get("technical_report_completed_mechanisms", {})) for item in group}
                 attempts = start_attempts("origin", group)
@@ -2273,11 +2341,13 @@ class ParadigmOrchestrator:
         # Only bases committed by this invocation may replace its original CAS
         # expectation. A foreign/newer write still fails the exact store check.
         enrichment_bases = {}
+        gate = getattr(self, "paper_author_gate", None)
 
         def resumable(candidate):
-            return _resumable_deep_snapshot(
-                getattr(self, "store", None), candidate, supporting
-            )
+            snapshot = _resumable_deep_snapshot(getattr(self, "store", None), candidate, supporting)
+            if snapshot and gate and any(not gate.admits(item) for item in snapshot.evidence):
+                return None  # A now-withheld active origin requires a new technical judgment.
+            return snapshot
 
         def deferred_snapshot(candidate):
             return _deferred_deep_snapshot(
@@ -2297,8 +2367,11 @@ class ParadigmOrchestrator:
                 fresh = copy.deepcopy(fresh_originals)
                 originals = {item.key: item for item in fresh_originals}
                 for item in fresh:
-                    item.evidence = item.input_evidence
-                    item.excluded_evidence = []
+                    if gate:
+                        gate.project(item)
+                    else:
+                        item.evidence = item.input_evidence
+                        item.excluded_evidence = []
                     item.mechanism_origin_support = {}
                     item.deep_checkpoint_stage = ""
                     item.deep_checkpoint_input_signature = ""
@@ -2583,7 +2656,7 @@ class ParadigmOrchestrator:
                     search_failed.extend(focus_failed)
                     if watched:
                         run_audit.event("research_focus_refresh", "watch",
-                            f"{len(watched)} 条旧路线本期无足够选材信号；未调用MAIN，不改变历史技术结论")
+                            f"{len(watched)} 条旧路线尚缺作者凭据或选材信号；未调用MAIN，不改变历史技术结论")
                 if values:
                     changed_inputs = [
                         candidate

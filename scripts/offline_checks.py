@@ -72,6 +72,7 @@ def _safe_environment() -> dict[str, str]:
             "RESEARCH_ARCHIVE_ENABLED": "false",
             "PARADIGM_DIRECTION_SIGNALS_ENABLED": "false",
             "PARADIGM_RESEARCH_FOCUS_ENABLED": "false",
+            "PARADIGM_PAPER_AUTHOR_GATE_ENABLED": "false",
             "PIPELINE_MODE": "paradigm",
             "PYTHONHASHSEED": "0",
             "TZ": "UTC",

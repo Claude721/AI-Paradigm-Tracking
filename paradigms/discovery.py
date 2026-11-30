@@ -615,8 +615,10 @@ def _within_lookback(item: RawProject, lookback_days: int) -> bool:
 
 
 def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
+    from .paper_author_gate import OPENALEX_AUTHORSHIP, folded_openalex_authorship, openalex_authorship, paper_author_anchor
     from sources.publication_dates import arxiv_identifier, publication_date_rank
     by_key: dict[str, TechnicalEvidence] = {}
+    author_anchors = {}
     title_keys: dict[str, str] = {}
     for item in items:
         arxiv = arxiv_identifier(item)
@@ -626,10 +628,16 @@ def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
             key = title_keys[title_key]
         if key not in by_key:
             by_key[key] = item
+            if item.evidence_type == EvidenceType.PRIMARY_PAPER:
+                author_anchors[key] = paper_author_anchor(item)
+                item.raw[OPENALEX_AUTHORSHIP] = openalex_authorship(item)
             if title_key:
                 title_keys[title_key] = key
             continue
         current = by_key[key]
+        # Capture while the work IDs and author lists are still source-owned.
+        # The generic merge below may join non-identical works by tight title.
+        author_receipt = folded_openalex_authorship(current, item, author_anchors[key]) if key in author_anchors else None
         preferred_date = item if publication_date_rank(item) > publication_date_rank(current) else current
         date_metadata = {key: preferred_date.raw[key] for key in (
             "publication_date_source", "publication_date_precision", "publication_date_status",
@@ -646,6 +654,10 @@ def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
         current.metrics.update(item.metrics)
         current.identifiers.update(item.identifiers)
         _merge_origin_raw(current.raw, item.raw)
+        # Explicit null replaces an older, no-longer-aligned receipt in the
+        # enriched read view; absence would let a cached value creep back in.
+        if current.evidence_type == EvidenceType.PRIMARY_PAPER:
+            current.raw[OPENALEX_AUTHORSHIP] = author_receipt
         current.raw.update(date_metadata)
         if item.organization and not current.organization:
             current.organization = item.organization

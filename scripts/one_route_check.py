@@ -88,6 +88,7 @@ async def run_sample(arxiv_id: str, guarded, directory: Path, result: dict, *, r
     # Late imports ensure .env/production configuration cannot influence this
     # explicitly isolated test. Use real stage implementations, never mocks.
     import httpx
+    import config
     from agents.paradigm_orchestrator import ParadigmOrchestrator
     from agents.llm_utils import resolve_model
     from database.paradigm_store import ParadigmStore
@@ -95,6 +96,7 @@ async def run_sample(arxiv_id: str, guarded, directory: Path, result: dict, *, r
     from paradigms.clustering import cluster_extractions
     from paradigms.discovery import _raw_to_origin
     from paradigms.enrichment import EvidenceEnricher
+    from paradigms.paper_author_gate import PaperAuthorGate
     from paradigms.scoring import score_candidate, is_reportable
     from reports.paradigm_generator import ParadigmReportGenerator, _report_input_violations
     from sources.arxiv_source import ArxivSource
@@ -132,7 +134,14 @@ async def run_sample(arxiv_id: str, guarded, directory: Path, result: dict, *, r
             raise ValueError("临时原点入库存在拒绝项")
         if len(origins) != 1:
             raise ValueError("临时原点入库身份/基数未闭合")
-        values = await ParadigmAnalyzer(concurrency=1, client=guarded, model=resolve_model("sub").model).run(origins)
+        author_gate = PaperAuthorGate(store.campaigns, request_limit=2) if config.PARADIGM_PAPER_AUTHOR_GATE_ENABLED else None
+        if author_gate:
+            await author_gate.check(origins, time.monotonic() + 15)
+            result["paper_author_selection"] = author_gate.result(origins[0])
+            if not author_gate.admits(origins[0]):
+                raise ValueError("样本关键作者凭据待核验，未发送论文给模型")
+        values = await ParadigmAnalyzer(concurrency=1, client=guarded, model=resolve_model("sub").model,
+                                        paper_author_gate=author_gate).run(origins)
         if len(values) != 1 or values[0].evidence.fingerprint != origins[0].fingerprint:
             raise ValueError("模型返回多个机制或不匹配原点，停止而非截断")
         extraction = values[0]
@@ -161,7 +170,8 @@ async def run_sample(arxiv_id: str, guarded, directory: Path, result: dict, *, r
         orchestrator.enricher.researchers.openalex_request_limit = identity_requests
         orchestrator.enricher.allow_partial_sources = True
         main_model = resolve_model("main").model
-        orchestrator.synthesizer = ParadigmSynthesizer(concurrency=1, client=main_guarded, model=main_model)
+        orchestrator.synthesizer = ParadigmSynthesizer(concurrency=1, client=main_guarded, model=main_model,
+                                                      paper_author_gate=author_gate)
         orchestrator.trajectory = ResearcherTrajectoryAnalyzer(concurrency=1, client=main_guarded,
                                                             model=main_model, stage_cache=store.campaigns)
         completed, budget_pending, failed = await orchestrator._deep_analyze_in_batches(

@@ -76,6 +76,7 @@ jobs:
       MAIN_AGENT_REQUEST_OPTIONS: ${{ vars.MAIN_AGENT_REQUEST_OPTIONS }}
       LLM_ENABLE_THINKING: "false"
       GITHUB_TOKEN: ${{ github.token }}
+      PARADIGM_PAPER_AUTHOR_GATE_ENABLED: ${{ vars.PARADIGM_PAPER_AUTHOR_GATE_ENABLED || 'true' }}
       OPENALEX_API_KEY: ${{ !inputs.models_only && secrets.OPENALEX_API_KEY || '' }}
       EMAIL_PUSH_ENABLED: "false"
       EMAIL_PUSH_REQUIRED: "false"

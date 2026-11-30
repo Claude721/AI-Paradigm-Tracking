@@ -304,6 +304,13 @@ def _render_markdown(payload: dict[str, Any]) -> str:
         qualification = selection.get("qualification") or {}
         if qualification:
             lines.append(f"- 名额前资格预筛：候选池 {qualification.get('pool', 0)}；有效回答 {qualification.get('answered', 0)}；明确排除 {qualification.get('screened_out', 0)}；未知/未审 {qualification.get('unknown', 0)}（不作技术否定）")
+        author_selection = selection.get("paper_author_selection") or {}
+        if author_selection:
+            lines.append(f"- 论文作者前置验收：{author_selection.get('counts', {})}；未核验者不送模型，不计技术淘汰。")
+            lines.extend(f"  - {row['fingerprint']}：{row['status']} / {row['reason']}"
+                         for row in author_selection.get("deferred", [])[:12])
+        if stats.get("paper_author_deferred_routes"):
+            lines.append(f"- 旧路线待补论文人物凭据：{len(set(stats['paper_author_deferred_routes']))}；不覆写既有技术结论。")
         dates = stats.get("publication_date_resolution") or {}
         if dates:
             lines.append(f"- 原文首发日期核对：{dates}；发生在来源版本绑定之前，失败不伪装为旧材料或技术淘汰。")

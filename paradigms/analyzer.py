@@ -75,6 +75,7 @@ class ParadigmAnalyzer:
         technical_report_mechanism_slice: int = 0,
         stage_cache=None,
         checkpoint_callback=None,
+        paper_author_gate=None,
     ):
         self.concurrency = max(concurrency, 1)
         self.client = client
@@ -86,6 +87,7 @@ class ParadigmAnalyzer:
         self.skill_loader = SkillLoader()
         self.stage_cache = stage_cache
         self.checkpoint_callback = checkpoint_callback
+        self.paper_author_gate = paper_author_gate
         self._eligibility_prefetch_failures = set()
         self.origin_benefits = {}
 
@@ -190,6 +192,8 @@ class ParadigmAnalyzer:
         """Reuse per-origin receipts even if later full reviews time out."""
         decisions, eligible = {}, []
         for item in evidence:
+            if self.paper_author_gate and not self.paper_author_gate.admits(item):
+                continue  # A missing identity receipt is not a technical verdict.
             issue = _origin_page_issue(item)
             if issue:
                 if issue != "access_challenge":
@@ -409,6 +413,8 @@ class ParadigmAnalyzer:
         )
 
     async def extract(self, evidence: TechnicalEvidence) -> list[ParadigmExtraction]:
+        if self.paper_author_gate and not self.paper_author_gate.admits(evidence):
+            return [self._failed_extraction(evidence, "关键作者身份凭据待核验；未调用技术模型")]
         if issue := _origin_page_issue(evidence):
             result = (self._failed_extraction(evidence, "原点访问挑战页，不是技术正文；保留待重新取材")
                       if issue == "access_challenge" else
@@ -1350,12 +1356,13 @@ def _validated_trajectory_payload(payload: dict) -> dict:
 class ParadigmSynthesizer:
     """在论文聚类和外部增强之后，形成证据化的范式级结论。"""
 
-    def __init__(self, concurrency: int = 3, client=None, model: str = "", *, allow_partial_sources: bool = False):
+    def __init__(self, concurrency: int = 3, client=None, model: str = "", *, allow_partial_sources: bool = False, paper_author_gate=None):
         self.concurrency = max(concurrency, 1)
         self.client = client
         self.model = model
         self.skill_loader = SkillLoader()
         self.allow_partial_sources = allow_partial_sources
+        self.paper_author_gate = paper_author_gate
         # Production gives every candidate its first turn before repairs. The
         # context is process-local and bound to the exact rendered request;
         # it is never a substitute for a durable completed judgment.
@@ -1380,7 +1387,15 @@ class ParadigmSynthesizer:
         return candidates
 
     async def _synthesize_one(self, candidate: ParadigmCandidate) -> None:
-        origins = [item for item in candidate.input_evidence if item.evidence_type in ORIGIN_EVIDENCE_TYPES]
+        gate = self.paper_author_gate
+        if gate and not gate.route_ready(candidate):
+            failure = evaluate_rubric(stage="final", innovation_types=candidate.innovation_types or [candidate.novelty_type or "other"], answers=[])
+            failure["failure_reason"] = failure["decision_reason"] = "论文关键作者凭据待核验；未调用综合模型"
+            candidate.rubric_assessment = failure
+            run_audit.event("paper_author_synthesis", "deferred", candidate.key)
+            return
+        inputs = gate.model_inputs(candidate) if gate else candidate.input_evidence
+        origins = [item for item in inputs if item.evidence_type in ORIGIN_EVIDENCE_TYPES]
         if origins and all(_origin_page_issue(item) for item in origins):
             failure = evaluate_rubric(stage="final", innovation_types=candidate.innovation_types or [candidate.novelty_type or "other"], answers=[])
             failure["failure_reason"] = failure["decision_reason"] = "当前原点均为非研究/挑战页，保留待重新取材；未调用综合模型"
@@ -1391,8 +1406,11 @@ class ParadigmSynthesizer:
             raise RuntimeError("社区查询未闭合，禁止综合为技术判断")
         # A fresh assessment can reconsider earlier exclusions. Cached closed
         # assessments bypass this method and retain their exact judgment.
-        candidate.evidence = candidate.input_evidence
-        candidate.excluded_evidence = []
+        if gate:
+            gate.project(candidate)
+        else:
+            candidate.evidence = candidate.input_evidence
+            candidate.excluded_evidence = []
         candidate.mechanism_origin_support = {}
         evidence_payload = _bounded_synthesis_evidence(candidate.evidence, candidate=candidate)
         visible_evidence_indices = {

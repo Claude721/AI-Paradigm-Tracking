@@ -76,7 +76,7 @@ def _diverse_origin_order(items):
     return list(_round_robin(queues))
 
 
-def bounded_origins(origins, *, limit, reference_time, days, ordinary_days=7):
+def bounded_origins(origins, *, limit, reference_time, days, ordinary_days=7, include_recent_arxiv_revisions=False):
     """Bound acquisition fairly, not technical eligibility or the deep queue.
 
     Reserve three turns for dated current material per backfill turn. Within
@@ -87,17 +87,24 @@ def bounded_origins(origins, *, limit, reference_time, days, ordinary_days=7):
     from datetime import timedelta
     cutoff = reference_time - timedelta(days=days)
     current_cutoff = reference_time - timedelta(days=min(ordinary_days, days))
+    def scheduling_date(item):
+        published = _evidence_datetime(item.published_at)
+        if include_recent_arxiv_revisions and item.source == "arxiv" and published:
+            updated = _evidence_datetime(str(item.raw.get("updated_at") or ""))
+            if updated and published < updated <= reference_time and updated >= current_cutoff:
+                return updated  # Scheduling only: never rewrite first-publication facts.
+        return published
     lanes = {"current": [], "backfill": []}
     seen = set()
     # Recency first. A priority tag breaks ties, not every new unknown paper.
     for item in sorted(origins, key=lambda value: (
         value.raw.get("origin_kind") == "technical_report",
-        _evidence_datetime(value.published_at) or reference_time - timedelta(days=days + 1),
+        scheduling_date(value) or reference_time - timedelta(days=days + 1),
         nonnegative_number(value.raw.get("origin_priority", 0)), value.fingerprint,
     ), reverse=True):
         if item.fingerprint in seen or item.evidence_type not in ORIGIN_EVIDENCE_TYPES:
             continue
-        date = _evidence_datetime(item.published_at)
+        date = scheduling_date(item)
         if not item.raw.get("explicit_seed") and date and not cutoff <= date <= reference_time:
             continue
         seen.add(item.fingerprint)

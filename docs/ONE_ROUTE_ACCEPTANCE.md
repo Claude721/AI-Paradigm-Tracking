@@ -2,6 +2,8 @@
 
 ## 当前入口与配置驱动契约
 
+论文样本在首次技术模型调用前遵循 `PARADIGM_PAPER_AUTHOR_GATE_ENABLED`（默认 true）。未能核验关键作者则停止模型判断；身份阶段最多额外 2 次公开 arXiv GET，不消耗模型预算或增加学术接口授权。`models_only=true` 不读取论文，不执行此步骤。
+
 本指南描述最近 3 天、最多一条路线、独立状态、无邮件/自动续跑的小样本验收；默认费用上限 20 元。实际付费调用须当次明确授权，本文和历史记录本身不构成持续调用许可。输入 arxiv_id 或 primary_url 二选一；后者只接受内置官方研究目录中真实链接的单篇文章。必须用原始发布时间落在运行冻结的 72 小时内，并读取一手正文，才调用模型。不会将 HF 收录时间、网页修改时间或旧论文 seed 视为近期发布。HF 原点日期与平台收录日期已分栏保存。
 
 以下价格仅为 2026-10-14 核验示例，不代表当前模型或有效报价：[Qwen 3.8 Flash](https://help.aliyun.com/zh/model-studio/qwen3-8-flash)、[Qwen 3.8 Max](https://help.aliyun.com/zh/model-studio/qwen3-8-max) 及[兼容 API](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)。当时北京原价分别为每百万输入/输出 0.8/2.7 元与 12/36 元；完整输入上限 991808，使用总输出限制与 10 token 误差。运行配置从 MAIN/SUB Variables/Secrets 读取，不写入价格代码；每次验收须重新核对实际接口与价格。
