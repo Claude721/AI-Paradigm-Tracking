@@ -246,7 +246,7 @@ class _BylineHTML(HTMLParser):
         self.stack[-1].children.append(data)
 
 
-def parse_authorship_html(html):
+def parse_authorship_html(html, *, require_individual_affiliation=False):
     """Parse explicit author containers and affiliation refs, not page prose."""
     parser = _BylineHTML()
     parser.feed(html)
@@ -289,8 +289,11 @@ def parse_authorship_html(html):
             if group:
                 author_nodes = [n for n in group.walk() if "ltx_personname" in n.classes]
                 own = [n for n in group.walk() if n.classes & {"ltx_affiliation", "ltx_role_affiliation"}]
-                if (len(author_nodes) == 1 and len(parts) == 1
-                        or len(own) == 1 and not re.search(r"\d", group.text())):
+                # A single comma-joined byline can explicitly share one
+                # affiliation. Separate name spans in a mixed group cannot.
+                shared = (len(own) == 1 and not re.search(r"\d", group.text())
+                          and (len(author_nodes) == 1 or not require_individual_affiliation))
+                if len(author_nodes) == 1 and len(parts) == 1 or shared:
                     values = [_clean_affiliation(n.text()) for n in own]
                     mapping[name] = list(dict.fromkeys(v for v in values if v))
                 # Resolve numbered affiliations only when the name's own
@@ -300,7 +303,7 @@ def parse_authorship_html(html):
                 targets = [by_id[ref] for ref in refs if ref in by_id]
                 values = [_clean_affiliation(target.text()) for target in targets
                           if target.classes & {"ltx_affiliation", "ltx_role_affiliation"}
-                          or _INSTITUTION.search(target.text())]
+                          or not require_individual_affiliation and _INSTITUTION.search(target.text())]
                 if any(values):
                     mapping[name] = list(dict.fromkeys(v for v in values if v))
                 if any(re.search(r"\bcorresponding author\b", target.text(), re.I) for target in targets):

@@ -15,17 +15,26 @@ import httpx
 from database.origin_state import source_signature
 from paradigms.authorship import individual_name, parse_authorship_html, source_authorship
 from paradigms.models import EvidenceType, ORIGIN_EVIDENCE_TYPES
+from paradigms.reputation import normalize_entity_name
 from paradigms.researcher_identity import normalized_person_name
+from research_watchlist import ORGANIZATIONS, PAPER_AUTHOR_INSTITUTION_ALIASES
 from sources.publication_dates import arxiv_identifier
 
-POLICY = "paper-author-selection-v2"
+POLICY = "paper-author-selection-v3"
 OPENALEX_AUTHORSHIP = "verified_openalex_authorship"
 AUTHOR_HOLD = "paper_author_hold"
+KEY_AUTHOR = "key_author"
+KNOWN_TEAM_MEMBER = "known_team_member"
 _HEADER_LIMIT = 256 * 1024
 _ABSTRACT = re.compile(r'<(?:div|section)\b[^>]*class=["\'][^"\']*\bltx_abstract\b', re.I)
 _TITLE = re.compile(r'<title\b[^>]*>([^<]+)</title\s*>', re.I)
 _INSTITUTION = re.compile(r"\b(?:university|universit\w+|institute|college|laborator\w+|research|labs?|academ\w+|inc|ltd|nvidia|google|meta|microsoft|openai|anthropic)\b|大学|研究院|研究所|实验室", re.I)
 _KEY_ROLE = re.compile(r"首位|第一|共同贡献|核心贡献|通讯|corresponding|equal contribution|lead", re.I)
+_KNOWN_INSTITUTIONS = frozenset(
+    normalize_entity_name(name) for name in (
+        *PAPER_AUTHOR_INSTITUTION_ALIASES, *(org["name"] for org in ORGANIZATIONS)
+    )
+)
 
 
 def _identity(item, graph_proof):
@@ -35,11 +44,19 @@ def _identity(item, graph_proof):
     ], ensure_ascii=False).encode()).hexdigest()
 
 
-def _strong_institutions(values):
+def _affiliation_fields(values):
     cleaned = (re.sub(r"^affiliation:\s*", "", v, flags=re.I).strip() for v in values if isinstance(v, str))
-    return [v[:180] for v in cleaned if len(v.split()) <= 18
-            and not re.search(r"@|https?://|correspondence|affiliation:", v, re.I)
-            and _INSTITUTION.search(v)][:4]
+    return [v for v in cleaned if 0 < len(v) <= 180 and len(v.split()) <= 18
+            and not re.search(r"@|https?://|correspondence|affiliation:", v, re.I)]
+
+
+def _known_institutions(fields):
+    # Only match a whole institution field or delimiter-separated component.
+    # A brand inside longer prose, a domain, or a global publisher is not evidence.
+    return [v for v in fields if any(
+        normalize_entity_name(part) in _KNOWN_INSTITUTIONS
+        for part in (v, *re.split(r"[,，;；]", v))
+    )]
 
 
 def _names(item):
@@ -50,9 +67,28 @@ def _key_author(fact, index):
     return index == 0 or bool(_KEY_ROLE.search(fact.role))
 
 
-def _proof(name, role, institutions, url, method):
+def _proof(name, role, affiliations, url, method, *, key_author, allow_partial=True):
+    fields = _affiliation_fields(affiliations)
+    known = _known_institutions(fields) if allow_partial else []
+    key_institutions = [v for v in fields if _INSTITUTION.search(v) or v in known]
+    if key_author and key_institutions:
+        basis, institutions = KEY_AUTHOR, key_institutions
+    elif known:
+        basis, institutions = KNOWN_TEAM_MEMBER, known
+    else:
+        return None
     return {"status": "verified", "provider": method, "source_url": url,
-            "author": name, "role": role, "institutions": institutions}
+            "author": name, "role": role, "institutions": institutions[:4], "basis": basis}
+
+
+def _preferred_proof(proofs):
+    partial = None
+    for proof in proofs:
+        if proof and proof["basis"] == KEY_AUTHOR:
+            return proof
+        if proof and partial is None:
+            partial = proof
+    return partial
 
 
 def _work_keys(item):
@@ -70,17 +106,23 @@ def _same_work(left, right):
     return bool(common) and all(left[key] == right[key] for key in common)
 
 
-def openalex_authorship(item):
+def openalex_authorship(item, *, allowed_names=None):
     """Use a source-owned receipt, never a generic merge of raw author maps."""
     stored = item.raw.get(OPENALEX_AUTHORSHIP)
     if isinstance(stored, dict):
         work = stored.get("work")
-        if (isinstance(work, dict) and _same_work(work, _work_keys(item))
+        name = normalized_person_name(stored.get("author", ""))
+        values = stored.get("institutions")
+        fields = _affiliation_fields(values) if isinstance(values, list) else []
+        basis = stored.get("basis", KEY_AUTHOR)  # Legacy source-owned receipts were key author only.
+        if (stored.get("status") == "verified" and stored.get("provider") == "openalex_work"
+                and isinstance(work, dict) and _same_work(work, _work_keys(item))
                 and re.fullmatch(r"https://openalex\.org/W\d+", str(stored.get("source_url", "")))
                 and re.fullmatch(r"https://openalex\.org/A\d+", str(stored.get("author_id", "")))
-                and normalized_person_name(stored.get("author", "")) in _names(item)
-                and isinstance(stored.get("institutions"), list) and _strong_institutions(stored["institutions"])):
-            return stored
+                and name in _names(item) and (allowed_names is None or name in allowed_names)
+                and (basis == KEY_AUTHOR and any(_INSTITUTION.search(v) for v in fields)
+                     or basis in (KEY_AUTHOR, KNOWN_TEAM_MEMBER) and _known_institutions(fields))):
+            return {**stored, "basis": basis}
         return None
     if item.source != "openalex" or item.raw.get("also_seen_on"):
         return None  # Old folded records have no authoritative author snapshot.
@@ -91,15 +133,21 @@ def openalex_authorship(item):
     affiliations = item.raw.get("author_affiliations")
     if not isinstance(ids, dict) or not isinstance(affiliations, dict):
         return None
-    for index, fact in enumerate(source_authorship(item)):
-        author_id = str(ids.get(fact.name, ""))
-        values = affiliations.get(fact.name)
-        institutions = _strong_institutions(values) if isinstance(values, list) else []
-        if _key_author(fact, index) and institutions and re.fullmatch(r"https://openalex\.org/A\d+", author_id):
-            source_url = f"https://openalex.org/{graph_id.rsplit('/', 1)[-1]}"
-            return {**_proof(fact.name, fact.role, institutions, source_url, "openalex_work"),
-                    "work": _work_keys(item), "author_id": author_id}
-    return None
+    work = _work_keys(item)
+    source_url = f"https://openalex.org/{graph_id.rsplit('/', 1)[-1]}"
+
+    def proofs():
+        for index, fact in enumerate(source_authorship(item)):
+            if allowed_names is not None and normalized_person_name(fact.name) not in allowed_names:
+                continue
+            author_id = str(ids.get(fact.name, ""))
+            values = affiliations.get(fact.name)
+            if isinstance(values, list) and re.fullmatch(r"https://openalex\.org/A\d+", author_id):
+                proof = _proof(fact.name, fact.role, values, source_url, "openalex_work", key_author=_key_author(fact, index))
+                if proof:
+                    yield {**proof, "work": work, "author_id": author_id}
+
+    return _preferred_proof(proofs())
 
 
 def paper_author_anchor(item):
@@ -112,12 +160,15 @@ def folded_openalex_authorship(current, incoming, anchor):
     work, byline = anchor
     if not _same_work(work, _work_keys(incoming)):
         return None
-    previous, received = openalex_authorship(current), openalex_authorship(incoming)
-    if previous and received and any(previous[key] != received[key] for key in ("author_id", "source_url")):
+    previous = openalex_authorship(current, allowed_names=byline)
+    received = openalex_authorship(incoming, allowed_names=byline)
+    if previous and received and (
+        previous["source_url"] != received["source_url"]
+        or (normalized_person_name(previous["author"]) == normalized_person_name(received["author"])
+            and previous["author_id"] != received["author_id"])
+    ):
         return None
-    if received and normalized_person_name(received["author"]) in byline:
-        return received
-    return previous
+    return _preferred_proof((received, previous))
 
 
 def _record_proof(item, graph_proof):
@@ -128,10 +179,13 @@ def _record_proof(item, graph_proof):
     html = arxiv_id and re.fullmatch(r"https://arxiv\.org/html/" + re.escape(arxiv_id) + r"(?:v\d+)?/?", doc_url)
     if not html:
         return None
+    # Old hydrated records may contain author maps from a generic merge.
+    # Keep the legacy key-author path; only a source-owned receipt or a fresh,
+    # explicitly mapped byline can supply the new partial proof.
     for index, fact in enumerate(source_authorship(item)):
-        institutions = _strong_institutions(fact.affiliations)
-        if _key_author(fact, index) and institutions:
-            return _proof(fact.name, fact.role, institutions, doc_url, "arxiv_byline")
+        if proof := _proof(fact.name, fact.role, fact.affiliations, doc_url, "arxiv_byline",
+                           key_author=_key_author(fact, index), allow_partial=False):
+            return proof
     return None
 
 
@@ -139,16 +193,20 @@ def _header_proof(item, header, url):
     title = _TITLE.search(header)
     if not title or normalized_person_name(unescape(title[1])) != normalized_person_name(item.title):
         return {"status": "unverified", "reason": "paper_title_not_aligned"}
-    parsed = parse_authorship_html(header)
+    parsed = parse_authorship_html(header, require_individual_affiliation=True)
     names = _names(item)
-    for index, author in enumerate(parsed["authors"]):
-        role = parsed["author_roles"].get(author, "") or ("署名首位作者" if index == 0 else "共同署名作者")
-        if not individual_name(author) or normalized_person_name(author) not in names or not (index == 0 or _KEY_ROLE.search(role)):
-            continue
-        institutions = _strong_institutions(parsed["author_affiliations"].get(author, ()))
-        if institutions:
-            return _proof(author, role, institutions, url, "arxiv_byline")
-    return {"status": "unverified", "reason": "no_work_linked_key_author_affiliation"}
+    first = normalized_person_name(item.authors[0]) if item.authors else ""
+
+    def proofs():
+        for author in parsed["authors"]:
+            name = normalized_person_name(author)
+            if not individual_name(author) or name not in names:
+                continue
+            role = parsed["author_roles"].get(author, "") or ("署名首位作者" if name == first else "共同署名作者")
+            yield _proof(author, role, parsed["author_affiliations"].get(author, ()), url, "arxiv_byline",
+                         key_author=bool(_KEY_ROLE.search(role)))
+
+    return _preferred_proof(proofs()) or {"status": "unverified", "reason": "no_work_linked_author_affiliation"}
 
 
 class PaperAuthorGate:

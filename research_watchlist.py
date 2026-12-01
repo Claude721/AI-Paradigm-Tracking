@@ -1,7 +1,7 @@
 """版本化的 AI 前沿机构、实验室、研究者与官方发布入口。
 
-名单的作用是提高召回与核验优先级，不替代技术硬门槛。大学只登记具体
-实验室，不登记整所学校；研究者只有在公开身份可核验后才贡献势能。
+名单的作用是提高召回与核验优先级，不替代技术硬门槛。发布者目录只登记
+大学的具体实验室；论文作者取材另有机构别名，不改变发布者或势能判定。
 """
 
 from __future__ import annotations
@@ -117,6 +117,27 @@ ORGANIZATIONS: tuple[dict, ...] = (
     {"id": "hku-mmlab", "name": "HKU MMLab", "aliases": ("HKU MMLab", "MMLab@HKU"), "kind": "university_lab", "focus": "视觉、多模态与生成模型"},
 )
 
+
+PAPER_AUTHOR_INSTITUTION_ALIASES = (
+    # Only use these on an explicit per-person affiliation in the current work.
+    # A parent company or university is not an alias for a specific lab.
+    "NVIDIA", "NVIDIA Corporation", "英伟达", "Google", "Google LLC", "谷歌",
+    "Microsoft", "Microsoft Corporation", "微软", "Meta", "Meta Platforms", "Meta Platforms Inc",
+    "Apple", "Apple Inc", "Amazon", "Amazon Web Services", "IBM", "Huawei", "华为",
+    "Alibaba", "Alibaba Group", "阿里巴巴", "腾讯", "Tencent", "ByteDance", "字节跳动", "Baidu", "百度",
+    "Cornell University", "Cornell", "Cornell Tech", "康奈尔大学",
+    "Georgia Institute of Technology", "Georgia Tech", "佐治亚理工学院",
+    "Stanford University", "Stanford", "斯坦福大学", "Massachusetts Institute of Technology", "MIT", "麻省理工学院",
+    "University of California Berkeley", "UC Berkeley", "加州大学伯克利分校",
+    "Carnegie Mellon University", "CMU", "卡内基梅隆大学", "New York University", "NYU", "纽约大学",
+    "Harvard University", "Princeton University", "University of Washington",
+    "University of Oxford", "University of Cambridge", "ETH Zurich", "ETH Zürich", "EPFL",
+    "Tsinghua University", "清华大学", "Peking University", "北京大学", "Zhejiang University", "浙江大学",
+    "Shanghai Jiao Tong University", "上海交通大学", "Fudan University", "复旦大学",
+    "University of Science and Technology of China", "中国科学技术大学",
+    "Chinese Academy of Sciences", "中国科学院", "Chinese University of Hong Kong", "香港中文大学",
+    "University of Hong Kong", "香港大学", "National University of Singapore", "新加坡国立大学",
+)
 
 # “已建立”只表示发布者身份与长期产出可核验，不替代技术硬门槛。未列入
 # 此集合的组织仍在监测层，出现正式报告、复现或独立讨论时照常进入分析。

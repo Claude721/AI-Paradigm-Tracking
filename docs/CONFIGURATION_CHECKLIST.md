@@ -187,7 +187,7 @@ TAVILY_MONTHLY_CREDIT_LIMIT=1000
 | PARADIGM_PRIORITY_AUTHOR_SWEEP_ENABLED | true |
 | PARADIGM_DIRECTION_SIGNALS_ENABLED | true；免费媒体/公开招聘/arXiv方向背景，独立于技术资格；不需要Key，入口失败不阻断交付 |
 | PARADIGM_RESEARCH_FOCUS_ENABLED | true；有界工作查询前移、同工作缓存供深挖复用，再按关注/投入或收益选材；无信号观察、执行错误pending，不是技术淘汰，无需新Secret |
-| PARADIGM_PAPER_AUTHOR_GATE_ENABLED | true；正式周报与单路线样本在论文首次模型阅读前核验关键作者工作机构。未核验保留待补；不改技术 Rubric。临时设 false 可回到旧取材方式，无新增 Secret |
+| PARADIGM_PAPER_AUTHOR_GATE_ENABLED | true；正式周报与单路线样本在论文首次模型阅读前核验本工作署名，关键作者有凭据或具名共同作者明确署名于已知机构即可进入下一步。无凭据保留待补；不改技术 Rubric。临时设 false 可回到旧取材方式，无新增 Secret |
 | PARADIGM_AUTO_RESUME_ENABLED | false |
 | PARADIGM_AUTO_RESUME_MAX_RUNS / TOTAL_BUDGET_SECONDS / MAX_TOKENS | 4 / 14400 / 4000000 |
 

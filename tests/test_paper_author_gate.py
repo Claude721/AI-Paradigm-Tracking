@@ -15,7 +15,7 @@ from database.paradigm_store import ParadigmStore, _deep_checkpoint_input_signat
 from paradigms.analyzer import ParadigmAnalyzer, ParadigmSynthesizer
 from paradigms.models import EvidenceType, assess_candidate_freshness
 from paradigms.discovery import _merge_origins
-from paradigms.paper_author_gate import AUTHOR_HOLD, OPENALEX_AUTHORSHIP, PaperAuthorGate
+from paradigms.paper_author_gate import AUTHOR_HOLD, KNOWN_TEAM_MEMBER, OPENALEX_AUTHORSHIP, PaperAuthorGate
 from runtime_clock import research_window
 from tests.test_research_focus import focus_process
 from tests import test_v0_delivery as fixture
@@ -31,6 +31,12 @@ def page(item, *, affiliation="Affiliation: Example Institute", author=None):
             '<div class="ltx_abstract">Content below this point is not identity evidence.</div></body></html>')
 
 
+def partial_page(item, affiliation):
+    # This view did not expose the first author's identity. The remaining
+    # person's byline order in the original source must not silently change.
+    return page(item, author=item.authors[-1], affiliation=affiliation)
+
+
 def graph_peer(item):
     graph = copy.deepcopy(item)
     graph.source = 'openalex'
@@ -41,6 +47,87 @@ def graph_peer(item):
 
 
 class PaperAuthorGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_team_receipt_uses_only_current_author_and_institution(self):
+        for affiliation in ("Affiliation: NVIDIA Corporation", "School of Computing, Cornell University", "MIT", "清华大学"):
+            with self.subTest(affiliation=affiliation):
+                item = origin()
+                item.authors = ["Alice Chen", "Bob Lee"]
+                gate = PaperAuthorGate(transport=httpx.MockTransport(lambda r: httpx.Response(
+                    200, text=partial_page(item, affiliation))))
+                await gate.check([item], time.monotonic()+5)
+                result = gate.result(item)
+                self.assertTrue(gate.admits(item), result)
+                self.assertEqual(result["basis"], KNOWN_TEAM_MEMBER)
+                self.assertEqual((result["author"], result["role"]), ("Bob Lee", "共同署名作者"))
+                self.assertEqual(len(result["institutions"]), 1)
+                self.assertEqual(item.authors, ["Alice Chen", "Bob Lee"])
+                self.assertNotIn("author_affiliations", item.raw)
+
+    async def test_unbound_or_spoofed_known_affiliations_do_not_unlock_paper(self):
+        item = origin()
+        item.authors = ["Alice Chen", "Bob Lee"]
+        item.organization = "NVIDIA"
+        item.raw["author_profile_urls"] = {"Bob Lee": "https://example.org/NVIDIA/Bob"}
+        ambiguous = partial_page(item, "NVIDIA").replace(
+            '<span class="ltx_personname">Bob Lee</span>',
+            '<span class="ltx_personname">Bob Lee</span><span class="ltx_personname">Carol Park</span>')
+        acknowledgement = partial_page(item, "").replace(
+            'Bob Lee</span>', 'Bob Lee<sup><a href="#note">1</a></sup></span>').replace(
+            '<div class="ltx_abstract">', '<p id="note">NVIDIA</p><div class="ltx_abstract">')
+        for html in (
+            partial_page(item, "NVIDIA alumni association"),
+            partial_page(item, "Example Institute"),
+            partial_page(item, "bob@nvidia.com"),
+            page(item, author="Unrelated Person", affiliation="NVIDIA"),
+            partial_page(item, ""),
+            ambiguous,
+            acknowledgement,
+        ):
+            with self.subTest(html=html):
+                gate = PaperAuthorGate(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=html)))
+                await gate.check([item], time.monotonic()+5)
+                self.assertFalse(gate.admits(item), gate.result(item))
+
+    async def test_explicit_numbered_and_shared_byline_links_can_supply_partial_proof(self):
+        item = origin()
+        item.authors = ["Alice Chen", "Bob Lee", "Carol Park"]
+        grouped = partial_page(item, "NVIDIA").replace("Carol Park</span>", "Bob Lee, Carol Park</span>")
+        numbered = partial_page(item, "").replace(
+            'Carol Park</span>', 'Carol Park<sup><a href="#inst">1</a></sup></span>').replace(
+            '<div class="ltx_abstract">',
+            '<span class="ltx_affiliation" id="inst">NVIDIA</span><div class="ltx_abstract">')
+        for html, author in ((grouped, "Bob Lee"), (numbered, "Carol Park")):
+            with self.subTest(author=author):
+                gate = PaperAuthorGate(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=html)))
+                await gate.check([item], time.monotonic()+5)
+                result = gate.result(item)
+                self.assertEqual((result.get("basis"), result.get("author")), (KNOWN_TEAM_MEMBER, author))
+
+    async def test_graph_partial_proof_survives_exact_fold_not_title_merge(self):
+        for same_work in (True, False):
+            with self.subTest(same_work=same_work):
+                paper = origin()
+                paper.title = "Research method with a sufficiently specific title"
+                paper.authors = ["Alice Chen", "Bob Lee"]
+                graph = graph_peer(paper)
+                # The nominal graph first author is absent from the canonical
+                # byline. It must not hide a qualified common coauthor.
+                graph.authors = ["Foreign Person", "Bob Lee"]
+                graph.raw.update(author_openalex_map={"Foreign Person": "https://openalex.org/A11",
+                                                       "Bob Lee": "https://openalex.org/A12"},
+                                 author_affiliations={"Foreign Person": ["Example Institute"], "Bob Lee": ["MIT"]})
+                if not same_work:
+                    graph.url = origin(2).url
+                    graph.identifiers["arxiv"] = "2610.00002"
+                merged = _merge_origins([paper, graph])[0]
+                gate = PaperAuthorGate(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+                await gate.check([merged], time.monotonic()+5)
+                self.assertEqual(gate.admits(merged), same_work)
+                if same_work:
+                    result = gate.result(merged)
+                    self.assertEqual((result["author_id"], result["basis"]), ("https://openalex.org/A12", KNOWN_TEAM_MEMBER))
+                    self.assertEqual(gate.requests, 0)
+
     async def test_unpublished_name_mismatch_and_brand_only_do_not_unlock(self):
         a, b = origin(1), origin(2)
         b.raw["author_profile_urls"] = {b.authors[0]: "https://linkedin.com/in/famous-name"}
@@ -187,17 +274,24 @@ class PaperAuthorGateTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = ParadigmStore(Path(directory)/'state.db')
             paper = origin()
-            detached = _merge_origins([paper, graph_peer(paper)])[0]
+            paper.authors = ["Alice Chen", "Bob Lee"]
+            graph = graph_peer(paper)
+            graph.raw.update(author_openalex_map={"Bob Lee": "https://openalex.org/A12"},
+                             author_affiliations={"Bob Lee": ["Cornell University"]})
+            detached = _merge_origins([paper, graph])[0]
             detached, _, _ = store.observe_origins([detached]); detached=detached[0]
             old = copy.deepcopy(detached)
             old.raw.pop(OPENALEX_AUTHORSHIP)
             gate = PaperAuthorGate(store.campaigns, request_limit=0)
             await gate.check([old], time.monotonic()+5)
             self.assertTrue(gate.admits(old))
+            self.assertEqual(gate.result(old)["basis"], KNOWN_TEAM_MEMBER)
             self.assertNotIn(OPENALEX_AUTHORSHIP, old.raw)
-            corrected = graph_peer(origin())
+            latest = origin()
+            latest.authors = paper.authors[:]
+            corrected = graph_peer(latest)
             corrected.raw['author_affiliations'] = {}
-            current = _merge_origins([origin(), corrected])[0]
+            current = _merge_origins([latest, corrected])[0]
             current, _, _ = store.observe_origins([current]); current=current[0]
             self.assertEqual(detached.source_revision, current.source_revision)
             await gate.check([detached], time.monotonic()+5)
@@ -260,18 +354,21 @@ class PaperAuthorGateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_strict_production_flow_preserves_unknown_pending_and_delivers_healthy_result(self):
         verified, pending = origin(1), origin(2)
+        verified.authors = ["Alice Chen", "Bob Lee"]
         helper = fixture.V0DeliveryTests()
         helper.store = ParadigmStore(Path(self.enterContext(tempfile.TemporaryDirectory()))/'state.db')
         process=helper.process(batch([verified, pending]), accepted=True)
         process.delivery_contract_version=5
         process.paper_author_gate=PaperAuthorGate(helper.store.campaigns, transport=httpx.MockTransport(lambda r:
-            httpx.Response(200,text=page(verified)) if r.url.path.endswith('00001') else httpx.Response(404)))
+            httpx.Response(200,text=partial_page(verified, "NVIDIA")) if r.url.path.endswith('00001') else httpx.Response(404)))
         process.analyzer.run=AsyncMock(wraps=process.analyzer.run)
         with patch.object(config,'PARADIGM_RESEARCH_FOCUS_ENABLED',False):
             result=await process.run(reference_time=NOW)
         self.assertTrue(result['delivery_ready'])
         self.assertEqual(result['research_scope_origin_count'],1)
         self.assertEqual(result['analysis_count'],1)
+        audit = result["origin_selection"]["paper_author_selection"]
+        self.assertEqual(audit["verified_by_basis"], {KNOWN_TEAM_MEMBER: 1})
         self.assertEqual([e.fingerprint for call in process.analyzer.run.await_args_list for e in call.args[0]], [verified.fingerprint])
         self.assertIn(pending.fingerprint, {e.fingerprint for e in helper.store.load_pending_origins()})
         self.assertEqual(len(process.pending_delivery),1)

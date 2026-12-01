@@ -306,7 +306,12 @@ def _render_markdown(payload: dict[str, Any]) -> str:
             lines.append(f"- 名额前资格预筛：候选池 {qualification.get('pool', 0)}；有效回答 {qualification.get('answered', 0)}；明确排除 {qualification.get('screened_out', 0)}；未知/未审 {qualification.get('unknown', 0)}（不作技术否定）")
         author_selection = selection.get("paper_author_selection") or {}
         if author_selection:
-            lines.append(f"- 论文作者前置验收：{author_selection.get('counts', {})}；未核验者不送模型，不计技术淘汰。")
+            lines.append(f"- 论文作者前置验收：{author_selection.get('counts', {})}；无取材凭据的论文不送模型，不计技术淘汰。")
+            bases = author_selection.get("verified_by_basis") or {}
+            if bases:
+                lines.append(f"  - 关键作者署名证据通过 {bases.get('key_author', 0)} 篇；"
+                             f"已知机构共同作者部分核验通过 {bases.get('known_team_member', 0)} 篇。"
+                             "仅表示取材放行，不代表全员已核验。")
             lines.extend(f"  - {row['fingerprint']}：{row['status']} / {row['reason']}"
                          for row in author_selection.get("deferred", [])[:12])
         if stats.get("paper_author_deferred_routes"):

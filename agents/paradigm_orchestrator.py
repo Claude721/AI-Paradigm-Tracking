@@ -1326,20 +1326,23 @@ class ParadigmOrchestrator:
         if not gate:
             return evidence, {}
         await gate.check(evidence, deadline, request_limit=request_limit)
-        admitted, counts, deferred = [], {}, []
+        admitted, counts, verified_by_basis, deferred = [], {}, {}, []
         for item in evidence:
             result = gate.result(item)
             status = result["status"]
             counts[status] = counts.get(status, 0) + 1
             if gate.admits(item):
                 admitted.append(item)
+                if status == "verified":
+                    basis = result.get("basis", "unspecified")
+                    verified_by_basis[basis] = verified_by_basis.get(basis, 0) + 1
             else:
                 deferred.append({"fingerprint": item.fingerprint, "url": item.url, "status": status,
                                  "reason": result.get("reason", "")})
         if deferred:
             run_audit.event("paper_author_" + phase, "deferred",
-                f"{len(deferred)} 篇未取得工作绑定的关键作者凭据；未送模型。{counts}")
-        return admitted, {"counts": counts, "deferred": deferred}
+                f"{len(deferred)} 篇未取得工作绑定的作者取材凭据；未送模型。{counts}")
+        return admitted, {"counts": counts, "verified_by_basis": verified_by_basis, "deferred": deferred}
 
     async def _focus_before_deep(self, candidates, supporting, deadline, stats, *, persist=True):
         """Also cover historical pending/refresh work, not only new discovery.
