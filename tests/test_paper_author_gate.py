@@ -232,6 +232,82 @@ class PaperAuthorGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gate.result(result)['author_id'], 'https://openalex.org/A10')
         self.assertEqual(tapped, [])
 
+    async def test_title_only_index_does_not_erase_work_linked_partial_proof(self):
+        paper = origin()
+        paper.title = "An exact title appearing in multiple discovery sources"
+        paper.authors = ["Alice Chen", "Bob Lee"]
+        graph = graph_peer(paper)
+        graph.raw.update(author_openalex_map={"Bob Lee": "https://openalex.org/A12"},
+                         author_affiliations={"Bob Lee": ["Cornell University"]})
+        weak = copy.deepcopy(paper)
+        weak.source = "huggingface-papers"
+        weak.url = "https://huggingface.co/papers/unlinked-index"
+        weak.identifiers = {"index": "aggregate-17"}
+        weak.raw.update(author_openalex_map={"Bob Lee": "https://openalex.org/A99"},
+                        author_affiliations={"Bob Lee": ["NVIDIA"]})
+        for sources in ([paper, graph, weak], [paper, weak, graph],
+                        [*_merge_origins(copy.deepcopy([paper, graph])), weak]):
+            with self.subTest(sources=[item.source for item in sources]):
+                merged, = _merge_origins(copy.deepcopy(sources))
+                gate = PaperAuthorGate(transport=httpx.MockTransport(lambda req: httpx.Response(429)))
+                await gate.check([merged], time.monotonic()+5)
+                result = gate.result(merged)
+                self.assertEqual(result["status"], "verified", result)
+                self.assertEqual(result["basis"], KNOWN_TEAM_MEMBER)
+                self.assertEqual(result["author_id"], "https://openalex.org/A12")
+                self.assertEqual(result["institutions"], ["Cornell University"])
+                self.assertEqual(merged.url, paper.url)
+                self.assertEqual(gate.requests, 0)
+
+    async def test_unaligned_fold_that_changes_locator_does_not_carry_prior_proof(self):
+        for change in ("arxiv", "doi", "openalex", "url", "canonical_source_url"):
+            with self.subTest(change=change):
+                paper = origin()
+                paper.title = "An exact title shared by unaligned bibliographic entries"
+                paper.identifiers = {"arxiv": "2610.00001", "doi": "10.1000/primary"}
+                if change == "url":
+                    # A stable arXiv ID exists, but the stored primary link is
+                    # lower-ranked and can be displaced by a new opaque URL.
+                    paper.url = "https://huggingface.co/papers/old-index"
+                graph = graph_peer(paper)
+                other = copy.deepcopy(paper)
+                other.source = "index"
+                other.url = "https://example.org/unrelated-work"
+                other.identifiers = {
+                    "arxiv": {"arxiv": "2610.00002"},
+                    "doi": {"doi": "10.1000/different"},
+                    "openalex": {"openalex": "https://openalex.org/W99"},
+                }.get(change, {})
+                if change == "canonical_source_url":
+                    other.raw["canonical_source_url"] = other.url
+                merged, = _merge_origins([paper, graph, other])
+                self.assertIsNone(merged.raw.get(OPENALEX_AUTHORSHIP))
+                gate = PaperAuthorGate(transport=httpx.MockTransport(lambda req: httpx.Response(429)))
+                await gate.check([merged], time.monotonic()+5)
+                self.assertFalse(gate.admits(merged))
+
+    async def test_exact_openalex_correction_supersedes_proof_in_retried_batch(self):
+        paper = origin()
+        paper.authors = ["Alice Chen", "Bob Lee"]
+        graph = graph_peer(paper)
+        for affiliations in ({}, {"Bob Lee": ["NVIDIA"]}):
+            with self.subTest(affiliations=affiliations):
+                earlier, = _merge_origins(copy.deepcopy([paper, graph]))
+                corrected = copy.deepcopy(graph)
+                corrected.raw["author_openalex_map"]["Bob Lee"] = "https://openalex.org/A12"
+                corrected.raw["author_affiliations"] = affiliations
+                fresh, = _merge_origins([corrected])
+                merged, = _merge_origins([earlier, fresh])
+                gate = PaperAuthorGate(transport=httpx.MockTransport(lambda req: httpx.Response(404)))
+                await gate.check([merged], time.monotonic()+5)
+                if affiliations:
+                    self.assertEqual(gate.result(merged)["basis"], KNOWN_TEAM_MEMBER)
+                    self.assertEqual(gate.result(merged)["author"], "Bob Lee")
+                    self.assertEqual(gate.requests, 0)
+                else:
+                    self.assertIsNone(merged.raw.get(OPENALEX_AUTHORSHIP))
+                    self.assertFalse(gate.admits(merged))
+
     async def test_discovery_title_match_or_foreign_author_cannot_graft_proof(self):
         for kind in ('wrong_paper', 'wrong_author', 'conflicting_doi'):
             with self.subTest(kind=kind):

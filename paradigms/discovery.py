@@ -635,9 +635,14 @@ def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
                 title_keys[title_key] = key
             continue
         current = by_key[key]
+        merged_url = item.url if _primary_url_rank(item.url) > _primary_url_rank(current.url) else current.url
+        merged_ids = {**current.identifiers, **item.identifiers}
         # Capture while the work IDs and author lists are still source-owned.
-        # The generic merge below may join non-identical works by tight title.
-        author_receipt = folded_openalex_authorship(current, item, author_anchors[key]) if key in author_anchors else None
+        # Use the exact resulting locator to decide whether a weak index can
+        # coexist with an existing receipt, without giving it new authority.
+        author_receipt = folded_openalex_authorship(
+            current, item, author_anchors[key], merged_url=merged_url, merged_ids=merged_ids,
+        ) if key in author_anchors else None
         preferred_date = item if publication_date_rank(item) > publication_date_rank(current) else current
         date_metadata = {key: preferred_date.raw[key] for key in (
             "publication_date_source", "publication_date_precision", "publication_date_status",
@@ -649,10 +654,9 @@ def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
         date_metadata.setdefault("publication_date_precision", "day" if len(current.published_at) == 10 else "second" if current.published_at else "unknown")
         if len(item.summary) > len(current.summary):
             current.summary = item.summary
-        if _primary_url_rank(item.url) > _primary_url_rank(current.url):
-            current.url = item.url
+        current.url = merged_url
         current.metrics.update(item.metrics)
-        current.identifiers.update(item.identifiers)
+        current.identifiers = merged_ids
         _merge_origin_raw(current.raw, item.raw)
         # Explicit null replaces an older, no-longer-aligned receipt in the
         # enriched read view; absence would let a cached value creep back in.

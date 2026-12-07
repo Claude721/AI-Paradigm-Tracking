@@ -106,6 +106,15 @@ def _same_work(left, right):
     return bool(common) and all(left[key] == right[key] for key in common)
 
 
+def _native_openalex_work_url(item):
+    if item.source != "openalex" or item.raw.get("also_seen_on"):
+        return ""  # A folded record's generic author maps are not source-owned.
+    graph_id = str(item.identifiers.get("openalex", ""))
+    if re.fullmatch(r"(?:https://openalex\.org/)?W\d+", graph_id):
+        return f"https://openalex.org/{graph_id.rsplit('/', 1)[-1]}"
+    return ""
+
+
 def openalex_authorship(item, *, allowed_names=None):
     """Use a source-owned receipt, never a generic merge of raw author maps."""
     stored = item.raw.get(OPENALEX_AUTHORSHIP)
@@ -124,17 +133,14 @@ def openalex_authorship(item, *, allowed_names=None):
                      or basis in (KEY_AUTHOR, KNOWN_TEAM_MEMBER) and _known_institutions(fields))):
             return {**stored, "basis": basis}
         return None
-    if item.source != "openalex" or item.raw.get("also_seen_on"):
-        return None  # Old folded records have no authoritative author snapshot.
-    graph_id = str(item.identifiers.get("openalex", ""))
-    if not re.fullmatch(r"(?:https://openalex\.org/)?W\d+", graph_id):
+    source_url = _native_openalex_work_url(item)
+    if not source_url:
         return None
     ids = item.raw.get("author_openalex_map")
     affiliations = item.raw.get("author_affiliations")
     if not isinstance(ids, dict) or not isinstance(affiliations, dict):
         return None
     work = _work_keys(item)
-    source_url = f"https://openalex.org/{graph_id.rsplit('/', 1)[-1]}"
 
     def proofs():
         for index, fact in enumerate(source_authorship(item)):
@@ -155,12 +161,21 @@ def paper_author_anchor(item):
     return _work_keys(item), _names(item)
 
 
-def folded_openalex_authorship(current, incoming, anchor):
+def folded_openalex_authorship(current, incoming, anchor, *, merged_url, merged_ids):
     """Only exact, non-conflicting work IDs and an existing byline allow transfer."""
     work, byline = anchor
-    if not _same_work(work, _work_keys(incoming)):
-        return None
     previous = openalex_authorship(current, allowed_names=byline)
+    if not _same_work(work, _work_keys(incoming)):
+        # No authority to add or withdraw an authorship receipt. Preserve an
+        # already-validated one only if the generic fold keeps its work intact.
+        old_canonical = current.raw.get("canonical_source_url")
+        new_canonical = incoming.raw.get("canonical_source_url", old_canonical)
+        if (previous and merged_url == current.url
+                and (new_canonical or merged_url) == (old_canonical or current.url)
+                and _work_keys(SimpleNamespace(url=merged_url, identifiers=merged_ids)) == _work_keys(current)
+                and merged_ids.get("openalex") == current.identifiers.get("openalex")):
+            return previous
+        return None
     received = openalex_authorship(incoming, allowed_names=byline)
     if previous and received and (
         previous["source_url"] != received["source_url"]
@@ -168,6 +183,10 @@ def folded_openalex_authorship(current, incoming, anchor):
             and previous["author_id"] != received["author_id"])
     ):
         return None
+    if previous and _native_openalex_work_url(incoming) == previous["source_url"]:
+        # A new observation of the very same original record supersedes
+        # its old receipt, including a correction that leaves no proof.
+        return received
     return _preferred_proof((received, previous))
 
 
