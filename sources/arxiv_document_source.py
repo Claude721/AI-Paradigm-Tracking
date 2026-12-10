@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import ipaddress
@@ -14,6 +15,7 @@ import httpx
 from paradigms.models import TechnicalEvidence, nonnegative_number
 from paradigms.authorship import parse_authorship_html
 from paradigms.publication import classify_publication, nonresearch_page_reason
+from sources.document_limits import bounded_document_get
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +24,8 @@ class ArxivDocumentClient:
     """只在深挖阶段读取官方 HTML，不把全量论文 PDF 送入初筛模型。"""
 
     async def hydrate(self, evidence: TechnicalEvidence) -> dict[str, str]:
-        if evidence.raw.get("document_excerpt"):
+        required = evidence.raw.get("required_report_document")
+        if evidence.raw.get("document_excerpt") and (not required or required_report_ready(evidence)):
             return {
                 "primary_document": (
                     "已读取一手正文/项目页，本阶段复用；实际来源见 document_source_url"
@@ -160,6 +163,9 @@ class ArxivDocumentClient:
             for item in linked_documents
         ]
         candidates = [url for url in candidates if _safe_public_url(url)]
+        required = evidence.raw.get("required_report_document")
+        if required:
+            candidates = [url for url in candidates if url == required]
         if not candidates:
             return {"primary_document": "官方页面给出文档链接，但没有安全的公开 URL"}
         errors = []
@@ -167,14 +173,19 @@ class ArxivDocumentClient:
             try:
                 download_url = url
                 parsed_url = urlparse(url)
-                if parsed_url.hostname == "huggingface.co" and "/blob/" in parsed_url.path:
+                if required:
+                    from sources.official_repository_release_source import repository_pdf_download
+                    download_url = repository_pdf_download(url)
+                    if not download_url:
+                        raise ValueError("官方仓库报告没有受支持的 PDF 入口")
+                elif parsed_url.hostname == "huggingface.co" and "/blob/" in parsed_url.path:
                     download_url = url.replace("/blob/", "/resolve/", 1)
                 async with httpx.AsyncClient(
                     timeout=45,
                     follow_redirects=True,
                     headers={"User-Agent": "AI-Paradigm-Radar/3.5"},
                 ) as client:
-                    response = await client.get(download_url)
+                    response = await bounded_document_get(client, download_url) if required else await client.get(download_url)
                     response.raise_for_status()
                 content_type = response.headers.get("content-type", "").casefold()
                 limit = (
@@ -183,10 +194,10 @@ class ArxivDocumentClient:
                     else 24_000
                 )
                 if response.content[:1024].lstrip().startswith(b"%PDF-"):
-                    excerpt = parse_arxiv_pdf(response.content, limit=limit)
+                    excerpt = await asyncio.to_thread(parse_arxiv_pdf, response.content, limit=limit)
                     source_kind = "official_linked_pdf"
                 else:
-                    if "application/pdf" in content_type:
+                    if required or "application/pdf" in content_type:
                         raise ValueError("PDF 响应不含有效文件头")
                     if (nonresearch_page_reason(str(response.url), response.text)
                             or nonresearch_page_reason(url)
@@ -292,6 +303,14 @@ class ArxivDocumentClient:
                 f"arXiv HTML 不可用，已改读官方 PDF 正文 {len(excerpt)} 字符"
             )
         }
+
+
+def required_report_ready(evidence: TechnicalEvidence) -> bool:
+    raw = evidence.raw
+    return bool(raw.get("required_report_document")
+                and raw.get("required_report_document") == raw.get("document_source_url")
+                and raw.get("document_source_kind") == "official_linked_pdf"
+                and raw.get("document_excerpt"))
 
 
 def parse_arxiv_pdf(content: bytes, *, limit: int = 50_000) -> str:

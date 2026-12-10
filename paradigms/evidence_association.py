@@ -34,6 +34,13 @@ def references_origin(candidate, evidence):
     ids = _ids(evidence)
     text = _normal(evidence.title + " " + evidence.summary)
     for origin in origins:
+        if (origin.source == "official-repository-release"
+                and origin.raw.get("required_report_document") == origin.url
+                and evidence.source == origin.source
+                and evidence.raw.get("relationship") == "official_release_repository"
+                and evidence.url in (origin.raw.get("github_repositories") or ())
+                and origin.url in (evidence.raw.get("report_document_urls") or ())):
+            return True  # Recorded by the same publisher-owned README, not title similarity.
         if ids & _ids(origin):
             return True
         title = _normal(origin.title)

@@ -421,7 +421,16 @@ class ParadigmAnalyzer:
                       self._eligibility_rejection(evidence, "非技术原点页面：" + issue + "；不生成机制假说"))
             review_archive.extraction(result)
             return [result]
-        if evidence.raw.get("origin_kind") == "technical_report":
+        if document_url := evidence.raw.get("required_report_document"):
+            from sources.arxiv_document_source import required_report_ready
+            if not required_report_ready(evidence):
+                run_audit.event("official_report_document", "deferred",
+                                f"{evidence.fingerprint} {document_url}：原文未核验或无法解析，保留待办；未抽取机制")
+                return [self._failed_extraction(evidence, "官方正式报告原文未核验；保留取证待办")]
+        if document_url or evidence.raw.get("origin_kind") == "technical_report":
+            if document_url:
+                run_audit.event("official_report_document", "read",
+                                f"{evidence.fingerprint} {document_url}：已取到正式报告正文")
             return await self._extract_technical_report(evidence)
 
         screening_material = evidence.summary

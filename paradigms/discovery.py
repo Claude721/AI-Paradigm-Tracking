@@ -187,7 +187,7 @@ class ParadigmDiscovery:
             plans[source.source_name] = hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         return plans
 
-    async def run(self, *, source_names: set[str] | None = None) -> DiscoveryBatch:
+    async def run(self, *, source_names: set[str] | None = None, prior_announcements=()) -> DiscoveryBatch:
         sources = self._sources()
         known = {source.source_name for source in sources}
         if source_names is not None and source_names - known:
@@ -204,6 +204,28 @@ class ParadigmDiscovery:
         arxiv_raw, hf_raw, follow_raw, *native_and_repository_batches = batches
         native_batches = native_and_repository_batches[:-1]
         repository_batch = native_and_repository_batches[-1]
+        repository_coverage = self.official_repositories.coverage()
+        if source_names is None or self.official_repositories.source_name in source_names:
+            pages = batches[sources.index(self.priority_pages)]
+            roots = [
+                root for item in [*pages, *prior_announcements]
+                if isinstance(item, TechnicalEvidence) and _evidence_datetime(item.published_at)
+                for root in item.raw.get("linked_report_repositories") or []
+            ]
+            if roots:
+                try:
+                    reports, lookups, readme_failures = await self.official_repositories.resolve_announced_reports(roots, repository_batch)
+                except Exception as exc:
+                    reports, lookups, readme_failures = [], dict.fromkeys(roots, type(exc).__name__), {}
+                repository_batch = [*repository_batch, *reports]
+                source_health[self.official_repositories.source_name]["results"] = len(repository_batch)
+                repository_coverage.update({
+                    "official_report_repository_lookups": lookups,
+                    "official_report_readme_failures": readme_failures,
+                    "official_report_links": [*(repository_coverage.get("official_report_links") or []),
+                        *({"repository": item.raw["release_event_url"], "url": item.url,
+                           "fingerprint": item.fingerprint, "status": "linked_not_read"} for item in reports)],
+                })
 
         origins = _convert_records(arxiv_raw, lambda item: [_raw_to_origin(item)], source_health[self.arxiv.source_name])
         # HF Daily Papers 可能覆盖 arXiv 查询词之外的重要论文，因此也作为候补原始论文。
@@ -248,6 +270,7 @@ class ParadigmDiscovery:
                     "source": item.source, "reason": reason, "retryable": reason == "access_challenge"})
             else:
                 usable_origins.append(item)
+        report_announcements = _bind_repository_report_releases(usable_origins)
         origins = _merge_origins(usable_origins)
         for item in origins:
             if not item.raw.get("frontier_domains"):
@@ -300,7 +323,8 @@ class ParadigmDiscovery:
         coverage["source_plan_signatures"] = self._plan_signatures()
         coverage["source_scope_signatures"] = self._plan_signatures(include_adapters=False)
         coverage["official_pages"] = self.priority_pages.coverage()
-        coverage["official_repositories"] = self.official_repositories.coverage()
+        coverage["official_repositories"] = repository_coverage
+        coverage["official_report_announcements"] = report_announcements
         coverage["curated_kol_sources"] = self.kol_feeds.coverage()
         coverage["high_signal_forums"] = self.high_signal_forums.coverage()
         coverage["curated_kol_x"] = self.kol_x.coverage()
@@ -376,7 +400,8 @@ class ParadigmDiscovery:
                     raise RuntimeError("未完成入口的召回范围发生变化；不能把换配置当作原批次覆盖完成")
         if not selected:
             return previous
-        fresh = await self.run(source_names=selected)
+        prior_announcements = [item for item in previous.origins if item.raw.get("linked_report_repositories")]
+        fresh = await self.run(source_names=selected, prior_announcements=prior_announcements) if prior_announcements else await self.run(source_names=selected)
         coverage = copy.deepcopy(previous.coverage)
         for name in selected:
             for field in ("source_plan_signatures", "source_scope_signatures"):
@@ -407,8 +432,10 @@ class ParadigmDiscovery:
         for name in selected:
             alias = aliases.get(name, name)
             counts[alias] = fresh.source_counts.get(alias, 0)
+        combined = [*previous.origins, *fresh.origins]
+        coverage["official_report_announcements"] = _bind_repository_report_releases(combined)
         return DiscoveryBatch(
-            origins=_merge_origins([*previous.origins, *fresh.origins]),
+            origins=_merge_origins(combined),
             supporting=list({item.fingerprint: item for item in [*previous.supporting, *fresh.supporting]}.values()),
             source_counts=counts, coverage=coverage,
         )
@@ -614,6 +641,48 @@ def _within_lookback(item: RawProject, lookback_days: int) -> bool:
     )
 
 
+def _bind_repository_report_releases(items: list[TechnicalEvidence]) -> list[dict]:
+    """Use dated, explicit first-party announcement links; repo age is not PDF age."""
+    from sources.official_repository_release_source import official_report_repository, repository_pdf_identity
+    reports = {}
+    for item in items:
+        if item.source == "official-repository-release" and item.raw.get("required_report_document") == item.url:
+            root = official_report_repository(str(item.raw.get("source_owner_id", "")),
+                                              str(item.raw.get("release_event_url", "")))
+            if root:
+                reports.setdefault(root, {}).setdefault(item.url, []).append(item)
+    receipts = {}
+    for item in sorted(items, key=lambda item: _evidence_datetime(item.published_at) or datetime.max.replace(tzinfo=timezone.utc)):
+        owner = item.raw.get("source_owner_id")
+        if item.source != "priority-research-page" or not owner:
+            continue
+        issued = {repository_pdf_identity(url) for url in item.raw.get("published_report_files") or []}
+        for root in item.raw.get("linked_report_repositories") or []:
+            urls = reports.get(root, {})
+            matched = [doc for url, group in urls.items() if repository_pdf_identity(url) in issued
+                       for doc in group if doc.raw.get("source_owner_id") == owner]
+            reason = "document_link_missing"
+            if urls:
+                reason = "document_release_not_bound"
+                if matched:
+                    reason = "announcement_date_unknown"
+                    if _evidence_datetime(item.published_at):
+                        bound = False
+                        for doc in matched:
+                            if not _evidence_datetime(doc.published_at):
+                                doc.published_at = item.published_at
+                                doc.raw["date_basis"] = "official_report_announcement"
+                                doc.raw["report_announcement_url"] = item.url
+                                doc.raw["source_published_at"] = item.raw.get("source_published_at") or item.published_at
+                                bound = True
+                            elif doc.raw.get("report_announcement_url") == item.url:
+                                bound = True
+                        reason = "dated_release_bound" if bound else "existing_document_date_retained"
+            receipts[(item.url, root)] = {"announcement": item.url, "repository": root,
+                                         "status": reason, "report_urls": sorted(urls)}
+    return list(receipts.values())
+
+
 def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
     from .paper_author_gate import OPENALEX_AUTHORSHIP, folded_openalex_authorship, openalex_authorship, paper_author_anchor
     from sources.publication_dates import arxiv_identifier, publication_date_rank
@@ -623,7 +692,9 @@ def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
     for item in items:
         arxiv = arxiv_identifier(item)
         key = "arxiv:" + arxiv if arxiv else item.identifiers.get("doi") or item.fingerprint
-        title_key = _safe_title_dedupe_key(item.title)
+        # A declared report has an exact document identity. Title-only
+        # folding can otherwise collapse it into a launch post or another PDF.
+        title_key = "" if item.raw.get("required_report_document") else _safe_title_dedupe_key(item.title)
         if title_key and title_key in title_keys:
             key = title_keys[title_key]
         if key not in by_key:

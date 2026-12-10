@@ -488,6 +488,9 @@ class ParadigmOrchestrator:
                 stats["origin_selection"]["qualification"] = stats.get("origin_scope_qualification", {})
                 if "paper_author_selection" in stats:
                     stats["origin_selection"]["paper_author_selection"] = stats["paper_author_selection"]
+                for name in ("formal_report_selection", "origin_qualification_exclusions"):
+                    if stats.get(name):
+                        stats["origin_selection"][name] = stats[name]
         with self.store.transaction():
             # Persist the downstream campaign snapshot before the upstream
             # discovery records are acknowledged. A crash commits both or none.
@@ -606,6 +609,8 @@ class ParadigmOrchestrator:
                     {
                         "title": extraction.evidence.title,
                         "source": extraction.evidence.source,
+                        "fingerprint": extraction.evidence.fingerprint,
+                        "url": extraction.evidence.url,
                         "origin_kind": extraction.evidence.raw.get(
                             "origin_kind", "research_paper"
                         ),
@@ -1298,7 +1303,16 @@ class ParadigmOrchestrator:
                 except Exception as exc:
                     run_audit.event("origin_scope_qualification", "deferred", type(exc).__name__)
                     break
-        eligible = [item for item in pool if decisions.get(item.fingerprint, ("", ""))[0] != "screen_out"]
+        # An announcement/README is a preview, not the declared report.
+        # A negative answer from the preview cannot close that report's Rubric.
+        eligible = [item for item in pool if item.raw.get("required_report_document")
+                    or decisions.get(item.fingerprint, ("", ""))[0] != "screen_out"]
+        stats["origin_qualification_exclusions"] = [
+            {"fingerprint": item.fingerprint, "url": item.url, "title": item.title,
+             "reason": decisions[item.fingerprint][1]}
+            for item in pool if not item.raw.get("required_report_document")
+            and decisions.get(item.fingerprint, ("", ""))[0] == "screen_out"
+        ]
         # Formal reports use their own mechanism index. A failed qualification
         # is kept unknown; it does not outrank a positively qualified original.
         known = [item for item in eligible if not _should_prefilter_origin(item)
@@ -1316,8 +1330,23 @@ class ParadigmOrchestrator:
             # qualification inputs. Do not multiply paid requests by breadth.
             selected = await select(selected, supporting, enricher=self.enricher,
                 analyzer=self.analyzer, deadline=deadline, stats=stats)
+        selected_keys = {item.fingerprint for item in selected}
+        pool_keys = {item.fingerprint for item in pool}
+        stats["formal_report_selection"] = [
+            {"fingerprint": item.fingerprint, "url": item.url, "title": item.title,
+             "status": ("selected" if item.fingerprint in selected_keys else
+                        "outside_qualification_pool" if item.fingerprint not in pool_keys else
+                        "watch" if item.raw.get("research_focus", {}).get("decision") == "watch" else
+                        "not_selected"),
+             "preview_decision": decisions.get(item.fingerprint, ("", ""))[0],
+             "reason": item.raw.get("research_focus", {}).get("reason", "")}
+            for item in origins if item.raw.get("required_report_document")
+        ]
         stats["origin_scope_qualification"] = {"pool": len(pool), "answered": len(decisions),
-            "screened_out": sum(value[0] == "screen_out" for value in decisions.values()),
+            "screened_out": len(stats["origin_qualification_exclusions"]),
+            "report_preview_screen_out_retained": sum(
+                bool(item.raw.get("required_report_document"))
+                and decisions.get(item.fingerprint, ("", ""))[0] == "screen_out" for item in pool),
             "unknown": len(ordinary) - len(decisions), "enabled": bool(can_screen)}
         return selected
 

@@ -304,6 +304,8 @@ def _render_markdown(payload: dict[str, Any]) -> str:
         qualification = selection.get("qualification") or {}
         if qualification:
             lines.append(f"- 名额前资格预筛：候选池 {qualification.get('pool', 0)}；有效回答 {qualification.get('answered', 0)}；明确排除 {qualification.get('screened_out', 0)}；未知/未审 {qualification.get('unknown', 0)}（不作技术否定）")
+            if qualification.get("report_preview_screen_out_retained"):
+                lines.append(f"  - {qualification['report_preview_screen_out_retained']} 份正式报告的简介预筛建议排除，但仍保留取材资格；未计入排除数。")
         author_selection = selection.get("paper_author_selection") or {}
         if author_selection:
             lines.append(f"- 论文作者前置验收：{author_selection.get('counts', {})}；无取材凭据的论文不送模型，不计技术淘汰。")
@@ -321,6 +323,14 @@ def _render_markdown(payload: dict[str, Any]) -> str:
             lines.append(f"- 原文首发日期核对：{dates}；发生在来源版本绑定之前，失败不伪装为旧材料或技术淘汰。")
         if stats.get("dependency_origin_count"):
             lines.append(f"- 已选路线新增上游补审：{stats['dependency_origin_count']}；独立依赖账本，不重排初始冻结取材范围。")
+        excluded = selection.get("origin_qualification_exclusions") or []
+        if excluded:
+            lines.append(f"- 廉价资格预筛未入选：{len(excluded)} 条；逐原点标题、URL 和原始理由见 JSON。")
+        reports = selection.get("formal_report_selection") or []
+        if reports:
+            lines.append("- 已识别的官方仓库报告（仅取材状态，读原文与抽取结果分别记录）：")
+            for row in reports[:30]:
+                lines.append(f"  - {row['title']}：{row['status']}；{row['url']}。{row['reason']}")
         lines.append("")
     lines.extend(["## 信源返回量（取材快照；续跑不代表本次重新请求）", ""])
     if source_counts:
@@ -328,6 +338,19 @@ def _render_markdown(payload: dict[str, Any]) -> str:
     else:
         lines.append("- 本轮未写入结构化信源计数。")
     coverage = stats.get("frontier_coverage") or {}
+    announced = coverage.get("official_report_announcements") or []
+    repositories = coverage.get("official_repositories") or {}
+    report_links = repositories.get("official_report_links") or []
+    lookups = repositories.get("official_report_repository_lookups") or {}
+    readme_failures = repositories.get("official_report_readme_failures") or {}
+    if announced or report_links:
+        lines.extend(["", "## 官方正式报告入口", "",
+                      f"- 发布页报告入口 {len(announced)} 个；解析到官方仓库 PDF 链接 {len(report_links)} 个。链接发现不等于正文已核验。"])
+        for row in announced[:30]:
+            lines.append(f"  - {row['announcement']} → {row['repository']}：{row['status']}")
+        for root, status in list(lookups.items())[:30]:
+            lines.append(f"  - GitHub {root}：{status}；README：{readme_failures[root]}" if root in readme_failures
+                         else f"  - GitHub {root}：{status}")
     input_exclusions = coverage.get("origin_input_exclusions") or []
     if input_exclusions:
         reasons = defaultdict(int)

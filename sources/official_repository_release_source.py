@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from html import unescape
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse, urlsplit
 
 import httpx
 
@@ -41,6 +42,7 @@ class OfficialRepositoryReleaseSource:
     """Watch first-party repositories without equating a repo with a paradigm."""
 
     source_name = "official-repository-release"
+    announcement_lookup_limit = 12
 
     def __init__(
         self,
@@ -132,7 +134,8 @@ class OfficialRepositoryReleaseSource:
             return []
 
     async def fetch(self) -> list[TechnicalEvidence]:
-        cutoff = research_now(self.reference_time) - timedelta(days=self.lookback_days)
+        now = research_now(self.reference_time)
+        cutoff = now - timedelta(days=self.lookback_days)
         headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {config.GITHUB_TOKEN}",
@@ -213,12 +216,11 @@ class OfficialRepositoryReleaseSource:
                     page_failures.append(f"{item['login']}:{page_error}")
                 for repository in repositories:
                     created = _parse_date(str(repository.get("created_at", "")))
-                    if created and created < cutoff:
+                    if not created or not cutoff <= created <= now:
                         continue
                     if repository.get("fork") or repository.get("archived"):
                         continue
-                    if created:
-                        recent.append((item, repository))
+                    recent.append((item, repository))
 
             async def get_readme(item: dict, repository: dict):
                 full_name = str(repository.get("full_name", ""))
@@ -239,6 +241,10 @@ class OfficialRepositoryReleaseSource:
             repository_details = await asyncio.gather(
                 *(get_readme(item, repository) for item, repository in recent)
             )
+            repo_reports = {
+                str(repo.get("full_name", "")): repository_report_documents(str(item["login"]), repo, readme)
+                for item, repo, readme in repository_details
+            }
 
             primary_targets = {
                 _linked_primary_material(
@@ -299,6 +305,7 @@ class OfficialRepositoryReleaseSource:
         unverified_primary: list[str] = []
         origin_count = 0
         native_origin_count = 0
+        report_links = []
         for configured, repository, readme in repository_details:
             owner_id = str(configured["owner"])
             owner = organization_record(owner_id) or {}
@@ -326,16 +333,26 @@ class OfficialRepositoryReleaseSource:
                     "independence": "publisher",
                     "verified_github_owner": str(configured["login"]),
                     "repository_created_at": created_at,
+                    "repository_pushed_at": str(repository.get("pushed_at") or ""),
                 },
             )
             results.append(support)
 
+            reports = repo_reports[str(repository.get("full_name", ""))]
+            if reports:
+                support.raw["report_document_urls"] = [document["url"] for document in reports]
+                for document in reports:
+                    origin = _repository_report_origin(support, owner_id, document)
+                    results.append(origin)
+                    report_links.append(_report_link_receipt(origin))
             primary_url = _linked_primary_material(
                 owner_id,
                 readme,
                 str(repository.get("homepage", "")),
             )
             if not primary_url:
+                if reports:
+                    continue  # The README is not a separate native mechanism.
                 repository_only.append(full_name)
                 qualifies, reason = _repository_origin_qualification(
                     repository, readme
@@ -363,6 +380,8 @@ class OfficialRepositoryReleaseSource:
                 unverified_primary.append(
                     f"{full_name}:{unverified_primary_urls.get(primary_url, 'unverified')}"
                 )
+                if reports:
+                    continue
                 qualifies, reason = _repository_origin_qualification(
                     repository, readme
                 )
@@ -477,6 +496,7 @@ class OfficialRepositoryReleaseSource:
             "recent_repositories": len(repository_details),
             "linked_primary_origins": origin_count,
             "repository_native_origins": native_origin_count,
+            "official_report_links": report_links,
             "external_primary_targets": len(primary_targets),
             "external_primary_validation_failures": len(unverified_primary_urls),
             "repository_only_releases": repository_only[:30],
@@ -485,8 +505,207 @@ class OfficialRepositoryReleaseSource:
         }
         return list({item.fingerprint: item for item in results}.values())
 
+    async def resolve_announced_reports(self, roots, base_records):
+        """One bounded follow-up; no dependence or fallback for the base scan."""
+        scanned = {
+            urlsplit(item.url).path.strip("/").casefold()
+            for item in base_records if isinstance(item, TechnicalEvidence)
+            and item.raw.get("relationship") == "official_release_repository"
+        }
+        configs = {str(item["login"]).casefold(): item for item in self.organizations}
+        lookups, readme_failures, requests = {}, {}, []
+        for root in dict.fromkeys(roots):
+            configured = configs.get(root.split("/", 1)[0])
+            if not configured or official_report_repository(str(configured["owner"]), f"https://github.com/{root}") != root:
+                continue
+            if root in scanned:
+                lookups[root] = "already_listed"
+            elif not config.GITHUB_TOKEN:
+                lookups[root] = "not_configured"
+            elif len(requests) < self.announcement_lookup_limit:
+                requests.append((root, configured))
+            else:
+                lookups[root] = "not_executed_request_limit"
+        if not requests:
+            return [], lookups, readme_failures
+        headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {config.GITHUB_TOKEN}",
+                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "AI-Paradigm-Radar/3.2"}
+        semaphore = asyncio.Semaphore(self.concurrency)
+        now = research_now(self.reference_time)
+        deadline = time.monotonic() + 30
+
+        def failure_reason(exc):
+            return f"http_{exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+
+        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+            async def resolve(root, configured):
+                endpoint = f"https://api.github.com/repos/{root}"
+                owner = str(configured["owner"])
+                async with semaphore:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        lookups[root] = "not_executed_time_limit"
+                        return []
+                    try:
+                        response = await asyncio.wait_for(client.get(endpoint, headers=headers), min(remaining, 8))
+                        response.raise_for_status()
+                        repo = response.json()
+                        if (not isinstance(repo, dict) or str(repo.get("full_name", "")).casefold() != root
+                                or official_report_repository(owner, str(repo.get("html_url", ""))) != root
+                                or repo.get("private") or repo.get("fork") or repo.get("archived")
+                                or not (created := _parse_date(str(repo.get("created_at", "")))) or created > now):
+                            lookups[root] = "repository_identity_unconfirmed"
+                            return []
+                    except Exception as exc:
+                        lookups[root] = failure_reason(exc)
+                        return []
+                    lookups[root] = "repository_resolved"
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        readme_failures[root] = "not_executed_time_limit"
+                        return []
+                    try:
+                        readme = await asyncio.wait_for(client.get(
+                            endpoint + "/readme", headers={**headers, "Accept": "application/vnd.github.raw+json"}), min(remaining, 8))
+                        readme.raise_for_status()
+                        documents = repository_report_documents(str(configured["login"]), repo, readme.text)
+                        # A report lookup at an old repo does not make its
+                        # historical stars a current-week adoption event.
+                        source = TechnicalEvidence(source=self.source_name, evidence_type=EvidenceType.IMPLEMENTATION,
+                            title=repo["full_name"], url=repo["html_url"], summary=readme.text[:4000],
+                            organization=str((organization_record(owner) or {}).get("name", configured["login"])),
+                            published_at=str(repo["created_at"]), keywords=list(repo.get("topics") or []),
+                            raw={"verified_github_owner": str(configured["login"]),
+                                 "repository_pushed_at": str(repo.get("pushed_at") or "")})
+                        return [_repository_report_origin(source, owner, document) for document in documents]
+                    except Exception as exc:
+                        readme_failures[root] = failure_reason(exc)
+                        return []
+            rows = await asyncio.gather(*(resolve(*item) for item in requests))
+        return [record for group in rows for record in group], lookups, readme_failures
+
     def coverage(self) -> dict[str, object]:
         return dict(self._coverage)
+
+
+_GITHUB_PART = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def official_report_repository(owner_id: str, url: str) -> str:
+    """An exact HTTPS repository root under the configured first-party owner."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return ""
+    parts = parsed.path.strip("/").split("/")
+    if (parsed.scheme != "https" or parsed.netloc.casefold() != "github.com" or parsed.query
+            or parsed.fragment or len(parts) != 2
+            or not all(_GITHUB_PART.fullmatch(part) and part not in {".", ".."} for part in parts)):
+        return ""
+    logins = {row["login"].casefold() for row in OFFICIAL_GITHUB_ORGANIZATIONS if row["owner"] == owner_id}
+    return "/".join(parts).casefold() if parts[0].casefold() in logins else ""
+
+
+def _repo_pdf_parts(url):
+    """Return owner/repo/ref/path for exact GitHub blob/raw PDF links."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return ()
+    if parsed.scheme != "https" or parsed.query or parsed.fragment:
+        return ()
+    parts = [unquote(part) for part in parsed.path.removeprefix("/").split("/")]
+    if parsed.netloc.casefold() == "github.com" and len(parts) >= 5 and parts[2] in {"blob", "raw"}:
+        parts.pop(2)
+    elif parsed.netloc.casefold() != "raw.githubusercontent.com":
+        return ()
+    if (len(parts) >= 4 and parts[-1].casefold().endswith(".pdf")
+            and all(_GITHUB_PART.fullmatch(part) and part not in {".", ".."} for part in parts[:3])
+            and all(_safe_repo_document_part(part) for part in parts[3:])):
+        return tuple(parts)
+    return ()
+
+
+def _safe_repo_document_part(part):
+    return bool(part and part not in {".", ".."} and not re.search(r"[/\\%?#\x00-\x1f\x7f]", part))
+
+
+def repository_pdf_download(url):
+    parts = _repo_pdf_parts(url)
+    return "https://raw.githubusercontent.com/" + "/".join(quote(part, safe="") for part in parts) if parts else ""
+
+
+def repository_pdf_identity(url):
+    parts = _repo_pdf_parts(url)
+    return (parts[0].casefold(), parts[1].casefold(), *parts[2:]) if parts else ()
+
+
+def repository_report_documents(login, repository, readme):
+    """Accept declared formal PDFs in this repository, not arbitrary cited repos."""
+    full_name = str(repository.get("full_name", ""))
+    parts = full_name.split("/")
+    if (len(parts) != 2 or parts[0].casefold() != login.casefold()
+            or not all(_GITHUB_PART.fullmatch(part) and part not in {".", ".."} for part in parts)):
+        return []
+    links = re.findall(r"(?<!!)\[([^\]\n]+)\]\(<?([^\s<>\)]+)>?(?:\s+[\"'][^\"']*[\"'])?\)", readme)
+    links.extend((re.sub(r"<[^>]+>", "", label), url)
+                 for url, label in re.findall(r"<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+                                              readme, re.I | re.S))
+    documents = {}
+    for label, href in links:
+        canonical_parts = _repo_pdf_parts(href)
+        if not canonical_parts:
+            try:
+                relative = urlsplit(href)
+            except ValueError:
+                continue
+            if relative.scheme or relative.netloc or href.startswith("/") or relative.query or relative.fragment:
+                continue
+            path = [unquote(part) for part in relative.path.removeprefix("./").split("/")]
+            branch = str(repository.get("default_branch") or "")
+            if not _GITHUB_PART.fullmatch(branch) or branch in {".", ".."}:
+                continue
+            if not path or not path[-1].casefold().endswith(".pdf") or not all(map(_safe_repo_document_part, path)):
+                continue
+            canonical_parts = (*parts, branch, *path)
+        if [part.casefold() for part in canonical_parts[:2]] != full_name.casefold().split("/"):
+            continue
+        _, _, ref, *path = canonical_parts
+        owner, name = parts
+        url = f"https://github.com/{owner}/{name}/blob/{ref}/" + "/".join(quote(part, safe="") for part in path)
+        title = label.strip()
+        if classify_publication(title=title, url=url, official=True).origin_kind == "technical_report":
+            documents.setdefault(url, {"title": title, "url": url})
+    return list(documents.values())
+
+
+def _repository_report_origin(support, owner_id, document):
+    url = document["url"]
+    title = document["title"]
+    classification = classify_publication(title=title, url=url, official=True)
+    return TechnicalEvidence(
+        source=support.source, evidence_type=EvidenceType.TECHNICAL_BLOG,
+        title=title, url=url, summary=support.summary, organization=support.organization,
+        keywords=support.keywords, raw={
+            "origin_kind": "technical_report", "origin_priority": 3,
+            "origin_classification_reason": classification.reason,
+            "document_format": classification.document_format,
+            "publisher_tier": "established" if organization_tier(owner_id) == "established" else "verified",
+            "publisher_evidence": f"内置核验的官方 GitHub 组织 {support.raw['verified_github_owner']}",
+            "source_owner_id": owner_id, "canonical_source_url": url,
+            "github_repositories": [support.url],
+            "release_event_url": support.url, "release_event_at": support.published_at,
+            "updated_at": support.raw.get("repository_pushed_at", ""),
+            "date_basis": "report_date_unknown",
+            "required_report_document": url,
+            "linked_research_documents": [document],
+        },
+    )
+
+
+def _report_link_receipt(origin):
+    return {"repository": origin.raw["release_event_url"], "url": origin.url,
+            "fingerprint": origin.fingerprint, "status": "linked_not_read"}
 
 
 def _repository_origin_qualification(

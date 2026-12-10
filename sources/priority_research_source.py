@@ -32,6 +32,24 @@ from sources.document_limits import bounded_document_get
 
 logger = logging.getLogger(__name__)
 
+_REPORT_LABEL = re.compile(r"technical\s+report|system\s+report|技术报告", re.I)
+_REPORT_RELEASE = re.compile(
+    r"\b(?:we\s+(?:(?:are|also|today|officially|now)\s+)*(?:release|publish|releasing|publishing)"
+    r"|today\s+we\s+(?:released|published))\b|(?:我们|今日|今天|正式).{0,12}(?:发布|公布)", re.I)
+_PAST_REPORT = re.compile(r"\b(?:previous(?:ly)?|earlier|last year|prior|originally)\b|此前|先前|往期|旧版", re.I)
+
+
+def _announces_report_file(label, body):
+    """A link alone or a citation to an old report is not a release claim."""
+    matches = list(re.finditer(re.escape(label), body, re.I))
+    if len(matches) != 1:
+        return False
+    match = matches[0]
+    prefix = re.split(r"[.!?](?=\s)|[。！？；;]", body[max(0, match.start() - 160):match.start()])[-1]
+    phrase = prefix + label
+    return bool(_REPORT_LABEL.search(phrase) and _REPORT_RELEASE.search(phrase)
+                and not _PAST_REPORT.search(phrase))
+
 
 @dataclass
 class _ResearchLink:
@@ -467,6 +485,8 @@ class PriorityResearchPageSource:
             self.bibliography_resolver.require_primary(row)
 
     def _parse_detail(self, index_url, link, response, cutoff, bibliography_rows, *, bibliography_verifications=None):
+        report_repositories: list[str] = []
+        published_report_files: list[str] = []
         if isinstance(response, Exception):
             self.page_coverage[index_url]["detail_failures"] = int(
                 self.page_coverage[index_url].get("detail_failures", 0)
@@ -555,6 +575,22 @@ class PriorityResearchPageSource:
                     for item in linked_documents
                 }.values()
             )
+            from sources.official_repository_release_source import official_report_repository, repository_pdf_identity
+            owner_id = str((source_record(index_url) or {}).get("owner", ""))
+            compact_body = _compact_text(body)
+            for label, url in article.links:
+                label = _compact_text(label)
+                pdf = repository_pdf_identity(url)
+                root = official_report_repository(owner_id, url if not pdf else
+                                                  f"https://github.com/{pdf[0]}/{pdf[1]}")
+                if root and label and (
+                    classify_publication(title=label, url=url if pdf else "").origin_kind == "technical_report"
+                    or re.search(r"(?:technical report|system report|技术报告)\s*(?::|：|at)?\s*"
+                                 + re.escape(label), compact_body, re.I)
+                ):
+                    report_repositories.append(root)
+                    if pdf and _announces_report_file(label, compact_body):
+                        published_report_files.append(url)
         title = title or link.title
         if not title or len(body) < 120:
             self.page_coverage[index_url]["detail_failures"] += 1
@@ -641,6 +677,8 @@ class PriorityResearchPageSource:
                     ),
                     "resolved_fetch_host": urlparse(str(response.url)).netloc,
                     "linked_research_documents": linked_documents,
+                    "linked_report_repositories": list(dict.fromkeys(report_repositories)),
+                    "published_report_files": list(dict.fromkeys(published_report_files)),
                     "source_owner_id": str(source_meta.get("owner", "")) if source_meta else "",
                     "document_excerpt_basis": "distributed" if len(body) > summary_limit else "complete",
                     "document_body_characters": len(body),
