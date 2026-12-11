@@ -27,6 +27,9 @@ from paradigms.models import (
 )
 from paradigms.researcher_identity import merge_researcher_profiles
 from paradigms.completion import ResearchNotCompleteError, require_completed_research
+from paradigms.report_paper_history import (
+    adds_weekly_event, carry_paper_support, mixed_report_route, paper_already_delivered,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -692,6 +695,17 @@ class ParadigmStore:
                 if previous:
                     if not config.PARADIGM_ALLOW_UPDATES:
                         continue
+                    if mixed_report_route(candidate):
+                        deliveries = conn.execute(
+                            "SELECT payload_json FROM report_deliveries WHERE paradigm_key=?",
+                            (candidate.key,),
+                        ).fetchall()
+                        # Deduplicate at publication, not by deleting research or
+                        # changing previously sealed report signatures.
+                        history = [candidate_from_dict(json.loads(value[0])) for value in deliveries]
+                        if (history and (candidate.prior_paper_support or paper_already_delivered(candidate, history))
+                                and not adds_weekly_event(candidate, history)):
+                            continue
                     candidate.report_kind = "update"
                 else:
                     candidate.report_kind = (
@@ -1231,6 +1245,7 @@ class ParadigmStore:
         术语变化而改名；这里用路线、问题、机制词和覆盖领域做保守匹配。
         """
         index = history_index or self.build_route_history_index()
+        previous_by_key = {}
         with self._connect() as conn:
             for candidate in candidates:
                 previous = index.get(candidate.key)
@@ -1249,6 +1264,7 @@ class ParadigmStore:
                     else:
                         candidate.key = key
                 if previous is not None:
+                    previous_by_key[candidate.key] = previous
                     candidate.lineage_path = list(
                         dict.fromkeys(
                             [
@@ -1288,7 +1304,27 @@ class ParadigmStore:
                     item.raw = {**item.raw, "historical": True}
                     candidate.evidence.append(item)
                     existing.add(item.fingerprint)
+                self._restore_report_paper_support(conn, candidate, previous_by_key.get(candidate.key))
         return candidates
+
+    @staticmethod
+    def _restore_report_paper_support(conn, candidate, previous=None):
+        if not mixed_report_route(candidate):
+            return
+        # The latest delivery can repair a legacy merged snapshot whose active
+        # receipt names only the PDF. Neither that delivery nor the PDF's date
+        # is modified. Do not resurrect papers previously set aside here.
+        row = conn.execute(
+            """SELECT payload_json FROM report_deliveries WHERE paradigm_key=?
+               ORDER BY delivered_at DESC, id DESC LIMIT 1""", (candidate.key,),
+        ).fetchone()
+        baseline = (previous,) if previous is not None else (candidate,)
+        if row:
+            baseline += (candidate_from_dict(json.loads(row[0])),)
+        blocked = {item.fingerprint for item in candidate.excluded_evidence}
+        if previous is not None:
+            blocked.update(item.fingerprint for item in previous.excluded_evidence)
+        carry_paper_support(candidate, *baseline, blocked=blocked)
 
     def load_refresh_candidates(
         self,
@@ -1318,16 +1354,17 @@ class ParadigmStore:
                 """,
                 params,
             ).fetchall()
-        candidates = []
-        for row in rows:
-            candidate = candidate_from_dict(json.loads(row[0]))
-            if candidate.key in excluded:
-                continue
-            for evidence in candidate.evidence:
-                evidence.raw = {**evidence.raw, "historical": True}
-            candidates.append(candidate)
-            if target_limit is not None and len(candidates) >= target_limit:
-                break
+            candidates = []
+            for row in rows:
+                candidate = candidate_from_dict(json.loads(row[0]))
+                if candidate.key in excluded:
+                    continue
+                self._restore_report_paper_support(conn, candidate)
+                for evidence in candidate.evidence:
+                    evidence.raw = {**evidence.raw, "historical": True}
+                candidates.append(candidate)
+                if target_limit is not None and len(candidates) >= target_limit:
+                    break
         return candidates
 
     def load_event_recalled_origins(self, supporting, *, reference_time, window_days):
@@ -1399,14 +1436,15 @@ class ParadigmStore:
                 """,
                 params,
             ).fetchall()
-        results = []
-        for row in rows:
-            candidate = candidate_from_dict(json.loads(row[0]))
-            if candidate.key in excluded:
-                continue
-            results.append(candidate)
-            if target_limit is not None and len(results) >= target_limit:
-                break
+            results = []
+            for row in rows:
+                candidate = candidate_from_dict(json.loads(row[0]))
+                if candidate.key in excluded:
+                    continue
+                self._restore_report_paper_support(conn, candidate)
+                results.append(candidate)
+                if target_limit is not None and len(results) >= target_limit:
+                    break
         return results
 
     def reopen_failed_community_judgments(self, *, allow_partial_sources=False) -> int:
@@ -2143,6 +2181,11 @@ def _deep_checkpoint_input_signature(candidate: ParadigmCandidate) -> str:
         ),
         "screening_rubric": candidate.screening_rubric,
     }
+    if candidate.prior_paper_support:
+        payload["report_paper_continuity"] = {
+            "prior_paper_support": candidate.prior_paper_support,
+            "policy": hashlib.sha256((root / "paradigms/report_paper_history.py").read_bytes()).hexdigest(),
+        }
     from agents.llm_utils import resolve_model, request_policy
     profile = resolve_model("main")
     payload["model_profile"] = [profile.provider, profile.model, profile.base_url]

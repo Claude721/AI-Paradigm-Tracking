@@ -521,6 +521,11 @@ def assess_candidate_freshness(
                 "relationship": str(value.raw.get("relationship", "")),
                 "independence": str(value.raw.get("independence", "")),
                 "metric_delta": value.raw.get("metric_delta", {}),
+                **({"material_metric_observed_at": _evidence_datetime(
+                    value.raw.get("metric_delta_observed_at")
+                ).isoformat()} if _material_uptake_delta(
+                    value, reference_time=now, window_days=window_days
+                ) else {}),
                 "qualification_reason": _qualifying_current_uptake(
                     value, route_key=candidate.key,
                     reference_time=now, window_days=window_days, candidate=candidate
@@ -1006,6 +1011,9 @@ class ParadigmCandidate:
     excluded_evidence: list[TechnicalEvidence] = field(default_factory=list)
     # Positive, route-scoped mechanism association; never source metadata.
     mechanism_origin_support: dict[str, Any] = field(default_factory=dict)
+    # Earlier, versioned paper judgments carried into a mixed report route for
+    # revalidation. They do not authorize evidence for a changed mechanism.
+    prior_paper_support: dict[str, Any] = field(default_factory=dict)
     researchers: list[ResearcherProfile] = field(default_factory=list)
     novelty_score: float = 0.0
     solidity_score: float = 0.0
@@ -1097,10 +1105,13 @@ class ParadigmCandidate:
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
+        fields_payload = asdict(self)
+        if not self.prior_paper_support:
+            fields_payload.pop("prior_paper_support")
         return {
             **{
                 key: value
-                for key, value in asdict(self).items()
+                for key, value in fields_payload.items()
                 if key not in {"evidence", "excluded_evidence", "researchers"}
             },
             "evidence": [item.to_dict() for item in self.evidence],
@@ -1176,7 +1187,7 @@ def candidate_from_dict(payload: dict[str, Any]) -> ParadigmCandidate:
         mappings={
             "mental_model", "community_coverage", "community_search_receipts", "screening_rubric", "direction_context",
             "rubric_assessment", "freshness_assessment",
-            "deep_checkpoint_synthesis_rubric", "mechanism_origin_support",
+            "deep_checkpoint_synthesis_rubric", "mechanism_origin_support", "prior_paper_support",
         },
         numbers={
             "novelty_score", "solidity_score", "scope_score", "momentum_score",
@@ -1194,6 +1205,16 @@ def candidate_from_dict(payload: dict[str, Any]) -> ParadigmCandidate:
             or not isinstance(support.get("origins"), dict)
             or any(not isinstance(k, str) or not k or not isinstance(v, str) or not v for k, v in support["origins"].items())):
         raise ValueError("候选原点机制关联回执无效")
+    prior = payload.get("prior_paper_support", {})
+    if prior and (prior.get("route_key") != payload.get("key")
+            or not isinstance(prior.get("papers"), dict)
+            or any(not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                or not isinstance(receipt, dict)
+                or not isinstance(receipt.get("revision"), str) or not receipt["revision"]
+                or not isinstance(receipt.get("mechanism_digest"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", receipt["mechanism_digest"])
+                for fingerprint, receipt in prior["papers"].items())):
+        raise ValueError("候选历史论文关联回执无效")
     from .search_receipts import SEARCH_STATUSES
     for provider, receipt in payload.get("community_search_receipts", {}).items():
         if (not isinstance(provider, str) or not provider or not isinstance(receipt, dict)

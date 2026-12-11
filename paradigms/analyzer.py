@@ -36,6 +36,7 @@ from .async_utils import gather_scoped
 from .search_receipts import blocking_searches, search_receipt_summary
 from .publication import nonresearch_page_reason
 from .authorship import candidate_authorship
+from .report_paper_history import prior_paper_indices
 from .rubric import (
     evaluate_rubric,
     legacy_dimension_scores,
@@ -1437,6 +1438,7 @@ class ParadigmSynthesizer:
                 if candidate.evidence[i].evidence_type not in ORIGIN_EVIDENCE_TYPES
             ),
         }
+        prior_indices = sorted(set(prior_paper_indices(candidate)) & visible_evidence_indices)
         prompt_fields = dict(
             provisional_name=candidate.name,
             route_family=candidate.route_family,
@@ -1458,8 +1460,18 @@ class ParadigmSynthesizer:
         initial_types = candidate.innovation_types or [candidate.novelty_type or "other"]
         initial_rubric = scoped_rubric_prompt("final", initial_types)
         def render_prompt(rubric):
-            return self.skill_loader.render("paradigm_synthesis", **prompt_fields,
-                                          rubric_definition=rubric)
+            prompt = self.skill_loader.render("paradigm_synthesis", **prompt_fields,
+                                             rubric_definition=rubric)
+            if prior_indices:
+                prompt += (
+                    "\n【正式报告补入已有论文路线】以下已展开 index 曾支持本路线的历史机制："
+                    f"{prior_indices}。逐项以论文原文为依据复核是否支持这次机制，"
+                    "支持则放入 mechanism_support_evidence_indices；确不支持则显式放入"
+                    " excluded_evidence_indices。不能仅因有新 PDF、论文较旧、没有发布日期"
+                    "或摘要与 PDF 重复就静默省略。无法核验不是不支持。"
+                    "若 PDF 包含论文没有的独立机制，不能借论文给它作证。"
+                )
+            return prompt
         prompt = render_prompt(initial_rubric)
         run_audit.event(
             "paradigm_synthesis",
@@ -1613,6 +1625,7 @@ class ParadigmSynthesizer:
                            if 0 <= i < len(candidate.evidence)
                            and candidate.evidence[i].evidence_type in ORIGIN_EVIDENCE_TYPES}
         support = payload.get("mechanism_support_evidence_indices")
+        explicit_support = support is not None
         if support is None:
             if len(distinct_origins(candidate.evidence[i] for i in visible_origins)) > 1:
                 raise ValueError("原点机制关联缺失：多原点必须显式确认 mechanism_support_evidence_indices")
@@ -1655,6 +1668,22 @@ class ParadigmSynthesizer:
             value = str(payload.get(field_name, "")).strip()
             if value:
                 setattr(candidate, field_name, value)
+        support = set(support)
+        unresolved_prior = []
+        for index, previous_digest in prior_paper_indices(candidate).items():
+            if (explicit_support and index in support) or index in raw_excluded:
+                continue
+            if previous_digest == mechanism_digest(candidate):
+                # The historical paper's exact mechanism and evidence version
+                # are unchanged. No new authority (or release date) is inferred.
+                support.add(index)
+            else:
+                unresolved_prior.append(index)
+        if unresolved_prior:
+            raise ValueError(
+                f"原点机制关联：历史论文 {unresolved_prior} 支持旧机制；机制变化后必须基于明细"
+                "明确确认支持或排除，不得静默丢弃。看不到论文内容时保留待办。"
+            )
         questions = _string_list(payload.get("open_questions"))
         if questions:
             candidate.open_questions = questions
@@ -1802,6 +1831,8 @@ def _bounded_synthesis_evidence(
         "citation",
     }
 
+    retained_papers = prior_paper_indices(candidate) if candidate is not None else {}
+
     def priority(pair: tuple[int, TechnicalEvidence]) -> tuple[int, int, int]:
         original_index, item = pair
         historical = bool(item.raw.get("historical"))
@@ -1809,6 +1840,8 @@ def _bounded_synthesis_evidence(
         lane = (
             0
             if evidence_type in primary_types and not historical
+            else 0
+            if original_index in retained_papers
             else 1
             if evidence_type in uptake_types and not historical
             else 2
