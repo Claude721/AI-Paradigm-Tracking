@@ -44,6 +44,11 @@ on:
         required: true
         default: "8"
         type: string
+      historical_route:
+        description: 历史复核专用 JSON {run_id,key}，只读快照，仅一次 MAIN；普通样本留空
+        required: false
+        default: ""
+        type: string
       live_authorized:
         description: 明确授权本次最多一条路线的真实模型测试；不发邮件、不恢复生产状态、不自动续跑
         required: true
@@ -59,7 +64,7 @@ concurrency:
 
 jobs:
   one-route:
-    if: inputs.live_authorized
+    if: inputs.live_authorized && inputs.historical_route == ''
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -141,4 +146,64 @@ jobs:
             logs/offline_checks.json
             logs/offline_checks.log
             logs/runtime_provenance.json
+          retention-days: 14
+
+  historical-route:
+    if: inputs.live_authorized && inputs.historical_route != ''
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SAMPLE_HISTORICAL_ROUTE: ${{ inputs.historical_route }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: 仅下载指定运行的状态和审计制品
+        env:
+          HISTORY_SNAPSHOT_DIR: ${{ runner.temp }}/history-snapshot
+          GH_TOKEN: ${{ github.token }}
+          SAMPLE_ARXIV_ID: ${{ inputs.arxiv_id }}
+          SAMPLE_PRIMARY_URL: ${{ inputs.primary_url }}
+          SAMPLE_MODELS_ONLY: ${{ inputs.models_only }}
+        run: |
+          if [[ -n "$SAMPLE_ARXIV_ID" || -n "$SAMPLE_PRIMARY_URL" || "$SAMPLE_MODELS_ONLY" == true ]]; then
+            exit 1
+          fi
+          run_id="$(jq -er 'select(type=="object" and (keys==["key","run_id"])) | .run_id | select(type=="number")' <<< "$SAMPLE_HISTORICAL_ROUTE")"
+          [[ "$run_id" =~ ^[1-9][0-9]{0,15}$ ]]
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "paradigm-radar-v0-state-$run_id" --dir "$HISTORY_SNAPSHOT_DIR/state"
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "paradigm-radar-audit-$run_id" --dir "$HISTORY_SNAPSHOT_DIR/audit"
+      - name: 安装依赖
+        run: python -m pip install -r requirements.txt
+      - name: 离线发布门（不注入模型或邮件凭据）
+        run: python scripts/offline_checks.py
+      - name: 只复核一条历史路线（最多一次 MAIN）
+        env:
+          HISTORY_SNAPSHOT_DIR: ${{ runner.temp }}/history-snapshot
+          HISTORY_LIVE_AUTHORIZED: ${{ inputs.live_authorized }}
+          MAIN_AGENT_PROVIDER: ${{ vars.MAIN_AGENT_PROVIDER }}
+          MAIN_AGENT_MODEL: ${{ vars.MAIN_AGENT_MODEL }}
+          MAIN_AGENT_BASE_URL: ${{ vars.MAIN_AGENT_BASE_URL }}
+          MAIN_AGENT_LLM_API_KEY: ${{ secrets.MAIN_AGENT_LLM_API_KEY }}
+          MAIN_AGENT_REQUEST_OPTIONS: ${{ vars.MAIN_AGENT_REQUEST_OPTIONS }}
+          LLM_ENABLE_THINKING: ${{ vars.LLM_ENABLE_THINKING || 'false' }}
+          SAMPLE_BUDGET_CNY: ${{ inputs.budget_cny }}
+          SAMPLE_PRICING_DATE: ${{ inputs.pricing_verified_on }}
+          SAMPLE_PRICE_CONTRACTS: ${{ inputs.price_contracts }}
+        run: python scripts/historical_route_check.py
+      - name: 保存去敏复核结论（不上传原文、快照或提示词）
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paradigm-radar-historical-route-${{ github.run_id }}
+          path: |
+            logs/historical_route/result.json
+            logs/offline_checks.json
           retention-days: 14

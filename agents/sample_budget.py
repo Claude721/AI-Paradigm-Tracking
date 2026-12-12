@@ -72,19 +72,23 @@ class SampleBudgetClient:
     Unknown charge/cancellation stops every role; no automatic retry or refund.
     """
     def __init__(self, client, *, path: Path, budget_cny, verified_on: date,
-                 model, base_url, price_contract, now: date | None = None):
+                 model, base_url, price_contract, now: date | None = None,
+                 initial_role="sub", max_requests=24):
         try:
             budget = Decimal(str(budget_cny))
         except Exception as exc:
             raise SampleBudgetError("费用上限无效") from exc
         if not budget.is_finite() or not 0 < budget <= 20:
             raise SampleBudgetError("单路线验收费用必须在 0 到 20 元内")
+        if initial_role not in {"main", "sub"} or type(max_requests) is not int or not 1 <= max_requests <= 24:
+            raise SampleBudgetError("验收角色或请求次数上限无效")
         self.verified_on, self.now = verified_on, now
         contract = PriceContract.parse(price_contract, model=model, base_url=base_url,
                                        verified_on=verified_on, now=now)
         self._validate_transport(client, contract)
         self.client, self.path, self.budget = client, Path(path), budget
-        self.contracts = {"sub": contract}
+        self.initial_role, self.max_requests = initial_role, max_requests
+        self.contracts = {initial_role: contract}
         self.spent = Decimal(0)
         self.calls, self.unknown = [], False
         self.lock = asyncio.Lock()
@@ -130,7 +134,7 @@ class SampleBudgetClient:
             create=partial(self._create, client, role))))
 
     async def create(self, **kwargs):
-        return await self._create(self.client, "sub", **kwargs)
+        return await self._create(self.client, self.initial_role, **kwargs)
 
     async def _create(self, transport, role, **kwargs):
         contract = self.contracts[role]
@@ -152,7 +156,7 @@ class SampleBudgetClient:
         input_price, output_price = Decimal(contract.input_price_cny), Decimal(contract.output_price_cny)
         reserve = (contract.input_limit * input_price + ceiling * output_price) / 1_000_000
         async with self.lock:
-            if self.unknown or len(self.calls) >= 24 or self.spent + reserve > self.budget:
+            if self.unknown or len(self.calls) >= self.max_requests or self.spent + reserve > self.budget:
                 raise SampleBudgetError("费用/请求次数停止线或未知扣费阻断；未发出请求")
             self.spent += reserve
             record = {"number": len(self.calls) + 1, "role": role, "model": contract.model,

@@ -178,6 +178,7 @@ def build_client(
     role: AgentRole = "main",
     *,
     timeout_seconds: int | float | None = None,
+    http_client=None,
 ) -> tuple[ModelPolicyClient, str]:
     """构建带显式供应商契约的客户端，返回 (client, model_name)"""
     resolved = resolve_model(role)
@@ -201,6 +202,7 @@ def build_client(
         # 业务层已经按阶段记录并执行一次显式重试；关闭 SDK 隐式重试，
         # 避免一个请求在 Actions 中无审计地等待数倍超时。
         max_retries=0,
+        **({"http_client": http_client} if http_client is not None else {}),
     )
     return ModelPolicyClient(client, resolved), resolved.model
 

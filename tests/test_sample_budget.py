@@ -67,6 +67,15 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
             await self.request(self.client(budget_cny=1))
         self.create.assert_not_awaited()
 
+    async def test_main_only_budget_cannot_issue_a_second_request(self):
+        client = self.client(initial_role="main", max_requests=1)
+        await self.request(client)
+        with self.assertRaises(SampleBudgetError):
+            await self.request(client)
+        self.assertEqual(self.create.await_count, 1)
+        self.assertEqual(set(client.contracts), {"main"})
+        self.assertEqual([item["role"] for item in client.calls], ["main"])
+
     async def test_main_sub_transports_share_one_total_budget_and_use_own_client(self):
         self.create.return_value = response(prompt=1_000_000, output=5000)
         other_create = AsyncMock(return_value=response(prompt=1_000_000, output=5000))

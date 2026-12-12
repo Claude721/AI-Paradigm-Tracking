@@ -122,6 +122,8 @@ source_platform_checks 只有单次明确授权后才开启；Tavily/X 可能消
 
 one-route-acceptance.yml 默认 3 天，两层合计最多 20 元、无邮件/生产状态。正常研究的 arxiv_id 与 primary_url 必须且只能选一项；后者须在已登记官方索引原样出现，生产解析器核验正文与原始日期。旧材料、仅修改日期、无日期不支付研究模型；拒绝多机制 Technical Report，不截断或放宽准入。`models_only=true` 则两项原点都留空，只各发一次最小模型请求，不调用其他信源。
 
+手工输入 `historical_route` 时使用单独 job：只读下载指定运行的状态和审计，检查路线与版本，以原运行时钟模拟时效和去重。仅 MAIN、一次有界请求、无外部增强/邮件/状态写回；制品只有去敏验收结论和费用证据。该模式不改变正式周报调度或普通单路线验收。
+
 价格保护通过 `price_contracts` 输入 sub/main 两角色 JSON 与 `pricing_verified_on`，不含代码日期或模型白名单。实际模型、地址、最高原价、完整输入容量、总输出参数/误差与响应模型别名须匹配；核验日期必须是运行当天。客户端共享一个账本与停止线，未知用量/取消不退款，不自动重跑。价格数据配置不限制生产模型选择。`identity_requests=0–8` 显式允许单路线 OpenAlex 人物身份查询；模型冒烟不注入该 Key，其他收费平台/SMTP 均不注入。研究采用 V0 部分来源容错；事实质量门保留，人物归因尽力而为且不虚构。完整输入格式见[样本指南](ONE_ROUTE_ACCEPTANCE.md)。
 
 历史 Runner 证据见 [来源](RUN_38347140838_SOURCE_REVIEW.md)、[接口](RUN_38370843944_INTERFACE_REVIEW.md)。当时全入口闭合目标不再适用 V0 交付。
