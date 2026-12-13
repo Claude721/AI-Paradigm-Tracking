@@ -168,6 +168,8 @@ class ParadigmOrchestrator:
             self.store.campaigns.save_discovery(campaign.campaign_id, batch)
         else:
             batch = campaign.discovery
+        from paradigms.weekly_delivery import include_publication_retries
+        retries = include_publication_retries(self.store, campaign, batch.supporting)
         ledger = self.store.campaigns.reconcile(campaign.campaign_id)
         closed = {row["key"] for row in ledger["execution_receipts"]
                   if row["kind"] in {"deep", "refresh"} and row["outcome"] == "completed"}
@@ -189,6 +191,7 @@ class ParadigmOrchestrator:
                  "frontier_coverage": batch.coverage, "coverage_incomplete": True,
                  "research_campaign": ledger, "research_incomplete": True, "run_incomplete": True,
                  "research_stage_interrupted": True, "research_interruption_kind": type(error).__name__,
+                 "publication_retries": retries,
                  "result_kind": weekly_result_kind(selected), "delivery_ready": True,
                  "research_scope_origin_count": ledger["origin_planned"],
                  "execution_complete": False,
@@ -1509,6 +1512,9 @@ class ParadigmOrchestrator:
         historical_pending_keys = set()
         if bounded:
             from paradigms.propagation import history_recall_plan
+            if self.delivery_contract_version == 5:
+                from paradigms.weekly_delivery import include_publication_retries
+                stats["publication_retries"] = include_publication_retries(self.store, self.campaign, supporting)
             history = self.store.load_refresh_candidates(limit=0, include_pending=True, include_rejected=True)
             current_members = self.store.campaigns.candidate_keys(self.campaign.campaign_id)
             history = [item for item in history if item.key not in current_members]
@@ -1821,6 +1827,9 @@ class ParadigmOrchestrator:
                     group.append(deep_tasks.pop(key))
                     deep_lanes.pop(key, None)
                 if group:
+                    # Rotation records the selection visit, not a paid attempt.
+                    # A held paper must not monopolize the oldest-first lane.
+                    _mark_refresh_attempted(self, [item for item in group if item.key in historical_pending_keys])
                     group, watched, focus_failed = await self._focus_before_deep(group, supporting, visit_deadline, stats)
                     focus_watched.update((item.key, item) for item in watched)
                     focus_failures.update(item.key for item in focus_failed)
@@ -1830,7 +1839,6 @@ class ParadigmOrchestrator:
                     finish_attempts(attempts, [], [], focus_failed, kind="deep")
                     visited_deep_keys.update(item.key for item in group)
                 if group:
-                    _mark_refresh_attempted(self, [item for item in group if item.key in historical_pending_keys])
                     attempts = start_attempts("deep", group)
                     done, budget, failures = await self._deep_analyze_in_batches(
                         group, supporting, visit_deadline

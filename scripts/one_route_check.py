@@ -134,7 +134,8 @@ async def run_sample(arxiv_id: str, guarded, directory: Path, result: dict, *, r
             raise ValueError("临时原点入库存在拒绝项")
         if len(origins) != 1:
             raise ValueError("临时原点入库身份/基数未闭合")
-        author_gate = PaperAuthorGate(store.campaigns, request_limit=2) if config.PARADIGM_PAPER_AUTHOR_GATE_ENABLED else None
+        author_gate = (PaperAuthorGate(store.campaigns, request_limit=2, allow_team_repository=False)
+                       if config.PARADIGM_PAPER_AUTHOR_GATE_ENABLED else None)
         if author_gate:
             await author_gate.check(origins, time.monotonic() + 15)
             result["paper_author_selection"] = author_gate.result(origins[0])

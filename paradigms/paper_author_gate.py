@@ -7,6 +7,7 @@ import json
 import re
 import time
 from html import unescape
+from html.parser import HTMLParser
 from types import SimpleNamespace
 from urllib.parse import urljoin, urlsplit
 
@@ -17,7 +18,8 @@ from paradigms.authorship import individual_name, parse_authorship_html, source_
 from paradigms.models import EvidenceType, ORIGIN_EVIDENCE_TYPES
 from paradigms.reputation import normalize_entity_name
 from paradigms.researcher_identity import normalized_person_name
-from research_watchlist import ORGANIZATIONS, PAPER_AUTHOR_INSTITUTION_ALIASES
+from research_watchlist import (OFFICIAL_GITHUB_ORGANIZATIONS, ORGANIZATIONS,
+                               PAPER_AUTHOR_INSTITUTION_ALIASES, PAPER_TEAM_REPOSITORY_OWNERS)
 from sources.publication_dates import arxiv_identifier
 
 POLICY = "paper-author-selection-v3"
@@ -25,6 +27,11 @@ OPENALEX_AUTHORSHIP = "verified_openalex_authorship"
 AUTHOR_HOLD = "paper_author_hold"
 KEY_AUTHOR = "key_author"
 KNOWN_TEAM_MEMBER = "known_team_member"
+VERIFIED_COLLECTIVE = "verified_collective"
+_TEAM_OWNERS = {login.casefold(): name for login, name in {
+    **{entry["login"]: entry["login"] for entry in OFFICIAL_GITHUB_ORGANIZATIONS},
+    **PAPER_TEAM_REPOSITORY_OWNERS,
+}.items()}
 _HEADER_LIMIT = 256 * 1024
 _ABSTRACT = re.compile(r'<(?:div|section)\b[^>]*class=["\'][^"\']*\bltx_abstract\b', re.I)
 _TITLE = re.compile(r'<title\b[^>]*>([^<]+)</title\s*>', re.I)
@@ -214,6 +221,13 @@ def _header_proof(item, header, url):
         return {"status": "unverified", "reason": "paper_title_not_aligned"}
     parsed = parse_authorship_html(header, require_individual_affiliation=True)
     names = _names(item)
+    # A hydrated collective header can hide the pre-hydration author list.
+    # Extra names may match only a fresh explicit author/affiliation pair;
+    # never transfer their ordering or affiliations from a generic merge.
+    original = item.raw.get("all_authors")
+    if isinstance(original, list):
+        names.update(normalized_person_name(name) for name in original
+                     if isinstance(name, str) and individual_name(name))
     first = normalized_person_name(item.authors[0]) if item.authors else ""
 
     def proofs():
@@ -228,9 +242,50 @@ def _header_proof(item, header, url):
     return _preferred_proof(proofs()) or {"status": "unverified", "reason": "no_work_linked_author_affiliation"}
 
 
+class _ProjectLinks(HTMLParser):
+    """Read only the front matter, never citations, examples or body links."""
+
+    def __init__(self):
+        super().__init__()
+        self.links = []
+        self.closed = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in {"section", "h2", "nav", "footer"} or "ltx_section" in (attrs.get("class") or "").split():
+            self.closed = True
+        if not self.closed and tag == "a" and attrs.get("href"):
+            self.links.append(attrs["href"])
+
+
+def _collective_project(item, header, front):
+    """A title-matched byline and repository are leads, not a positive receipt."""
+    names = parse_authorship_html(header, require_individual_affiliation=True)["authors"]
+    teams = [name for name in names if re.search(r"\b(team|consortium|collaboration|group)$|团队|研究组", name, re.I)]
+    if not teams:
+        return None
+    links = _ProjectLinks()
+    links.feed(front)
+    for link in links.links:
+        match = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9][A-Za-z0-9_.-]{2,99})/?", link)
+        if not match:
+            continue
+        login, repo = match.groups()
+        org = _TEAM_OWNERS.get(login.casefold())
+        if not org or not re.search(r"(?<!\w)" + re.escape(normalize_entity_name(repo)) + r"(?!\w)",
+                                    normalize_entity_name(item.title)):
+            continue
+        for team in teams:
+            if normalize_entity_name(team).startswith(normalize_entity_name(org) + " "):
+                return team, login, repo, org
+    return None
+
+
 class PaperAuthorGate:
-    def __init__(self, cache=None, *, request_limit=64, concurrency=4, transport=None):
+    def __init__(self, cache=None, *, request_limit=64, concurrency=4, transport=None,
+                 allow_team_repository=True):
         self.cache, self.transport = cache, transport
+        self.allow_team_repository = allow_team_repository
         self.request_limit = request_limit
         self.requests = 0
         self._semaphore = asyncio.Semaphore(concurrency)
@@ -259,7 +314,9 @@ class PaperAuthorGate:
         key = self._key(item)
         if key not in self._results and key not in self._cache_misses:
             cached = self.cache.cache_get(POLICY, key) if self.cache else None
-            if isinstance(cached, dict) and cached.get("status") == "verified" and cached.get("author") and cached.get("institutions"):
+            if (isinstance(cached, dict) and cached.get("status") == "verified" and cached.get("institutions")
+                    and (cached.get("author") or (cached.get("basis") == VERIFIED_COLLECTIVE
+                         and cached.get("team") and cached.get("repository")))):
                 self._results[key] = cached
             else:
                 self._cache_misses.add(key)
@@ -362,13 +419,55 @@ class PaperAuthorGate:
                     return {"status": "unverified", "reason": "arxiv_html_not_available"}
                 response.raise_for_status()
                 header = bytearray()
+                fallback = None
                 async for chunk in response.aiter_bytes(chunk_size=8192):
                     header.extend(chunk[:_HEADER_LIMIT - len(header)])
                     body = header.decode("utf-8", errors="replace")
                     if marker := _ABSTRACT.search(body):
-                        return _header_proof(item, body[:marker.start()], url)
+                        if fallback is None:
+                            fallback = _header_proof(item, body[:marker.start()], url)
+                            if (not self.allow_team_repository
+                                    or fallback.get("reason") != "no_work_linked_author_affiliation"
+                                    or not re.search(r"\b(team|consortium|collaboration|group)\b|团队|研究组",
+                                                     body[:marker.start()], re.I)):
+                                return fallback
+                        # Project links often follow the abstract. Never parse
+                        # post-abstract names or institutions as byline facts.
+                        if "<h2" in body[marker.end():] or "<section" in body[marker.end():]:
+                            break
                     if len(header) >= _HEADER_LIMIT:
                         break
+                if fallback is not None:
+                    project = _collective_project(item, body[:marker.start()], body[marker.end():])
+                    if project:
+                        return await self._confirm_team(client, project, url, arxiv_id, cap)
+                    return fallback
                 break
         # A 200 shell/partial document is not proof of absence.
         return {"status": "unavailable", "reason": "front_matter_not_closed"}
+
+    async def _confirm_team(self, client, project, url, arxiv_id, cap):
+        team, login, repo, org = project
+        if self.requests >= cap:
+            return {"status": "not_executed", "reason": "identity_request_limit"}
+        self.requests += 1
+        endpoint = f"https://raw.githubusercontent.com/{login}/{repo}/main/README.md"
+        async with client.stream("GET", endpoint) as response:
+            if response.status_code != 200:
+                return {"status": "unavailable", "reason": f"team_readme_http_{response.status_code}"}
+            data = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=8192):
+                data.extend(chunk)
+                if len(data) >= 32768:
+                    break
+        intro = data.decode("utf-8", errors="replace")
+        intro = re.split(r"(?im)^#{1,4}\s+(?:references|related work|acknowledg|citation)", intro)[0]
+        # Require the official repo to identify this work as its own paper,
+        # not simply mention the ID or cite a related paper.
+        target = r"https://arxiv\.org/(?:abs|pdf)/" + re.escape(arxiv_id) + r"(?:v\d+)?(?:\.pdf)?"
+        label = r"(?:paper|technical report|arxiv|report|论文|技术报告)"
+        if not re.search(rf"""(?i)(?:\[\s*{label}\s*\]\({target}\)|<a\s+href=["']{target}["'][^>]*>\s*(?:<b>)?\s*{label}\s*(?:</b>)?\s*</a>)""", intro):
+            return {"status": "unverified", "reason": "team_work_not_confirmed"}
+        return {"status": "verified", "provider": "arxiv_official_repository",
+                "source_url": url, "repository": f"https://github.com/{login}/{repo}",
+                "team": team, "institutions": [org], "basis": VERIFIED_COLLECTIVE}

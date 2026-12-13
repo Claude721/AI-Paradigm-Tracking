@@ -312,12 +312,15 @@ def _render_markdown(payload: dict[str, Any]) -> str:
             bases = author_selection.get("verified_by_basis") or {}
             if bases:
                 lines.append(f"  - 关键作者署名证据通过 {bases.get('key_author', 0)} 篇；"
-                             f"已知机构共同作者部分核验通过 {bases.get('known_team_member', 0)} 篇。"
+                             f"已知机构共同作者部分核验通过 {bases.get('known_team_member', 0)} 篇；"
+                             f"集体署名与官方仓库互证 {bases.get('verified_collective', 0)} 篇。"
                              "仅表示取材放行，不代表全员已核验。")
             lines.extend(f"  - {row['fingerprint']}：{row['status']} / {row['reason']}"
                          for row in author_selection.get("deferred", [])[:12])
         if stats.get("paper_author_deferred_routes"):
             lines.append(f"- 旧路线待补论文人物凭据：{len(set(stats['paper_author_deferred_routes']))}；不覆写既有技术结论。")
+        if stats.get("publication_retries"):
+            lines.append(f"- 补写复用历史研究检查点 {len(stats['publication_retries'])} 条，不计作新增模型请求；仍须通过本期时效和交付去重。")
         dates = stats.get("publication_date_resolution") or {}
         if dates:
             lines.append(f"- 原文首发日期核对：{dates}；发生在来源版本绑定之前，失败不伪装为旧材料或技术淘汰。")

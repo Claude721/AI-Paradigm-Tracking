@@ -450,6 +450,9 @@ RESEARCH_SOURCES: tuple[dict, ...] = (
 )
 
 
+# 仅用于反向核对论文的团队署名，不扩展仓库发现范围。登录名 → 机构署名前缀。
+PAPER_TEAM_REPOSITORY_OWNERS = {"Tencent-Hunyuan": "Tencent"}
+
 # 官方 GitHub 组织是“发布事件雷达”，不是范式背书。仓库链接外部一手
 # 论文/技术页时优先使用外部原点；没有外链时，只有结构化 README 与代码
 # 接口真正定义了原创 intervention 才能形成原生实现假说。stars 不能单独晋级。

@@ -231,6 +231,8 @@ class ParadigmReportGenerator:
             except Exception as exc:
                 # No raw provider response or prompt in the public receipt.
                 failures[item.key] = type(exc).__name__
+                if isinstance(exc, (ReportInputContractError, ReportQualityContractError)):
+                    _audit_route_issues(item, "publication", exc.violations)
                 run_audit.event("weekly_publication", "route_excluded", f"{item.key}: {type(exc).__name__}")
                 return
             # Persistence is outside the route/model failure boundary. A
@@ -514,6 +516,10 @@ class ParadigmReportGenerator:
                 temperature=0.2,
                 max_tokens=1600,
             )
+            normalized = _normalize_route_markup(content, candidate)
+            if normalized != content:
+                run_audit.event("weekly_route_draft", "markup_normalized", candidate.key)
+            content = normalized
             last_violations = _route_draft_violations(content, candidate)
             if not last_violations:
                 run_audit.event(
@@ -522,10 +528,9 @@ class ParadigmReportGenerator:
                     f"路线草稿 {index}/{total} 通过；输入 {len(prompt)} 字符，输出 {len(content)} 字符",
                 )
                 return content
-        raise ValueError(
-            f"路线草稿未通过质量闸门 [{candidate.name}]: "
-            + "；".join(last_violations)
-        )
+            _audit_route_issues(candidate, f"draft_{attempt + 1}", last_violations)
+        # The detailed, redacted failure of each pass is in the audit.
+        raise ValueError("路线草稿两次未通过质量校验")
 
     @staticmethod
     def _empty_report(date: str, stats: dict) -> str:
@@ -895,6 +900,36 @@ def _group_route_drafts(candidates, drafts):
             for state, values in groups.items() if values]
 
 
+def _audit_route_issues(candidate, stage, issues):
+    # Validator messages may interpolate untrusted URLs, route names or text.
+    # Only expose known rule names, never the rejected text or a signed URL.
+    rules = []
+    for issue in issues:
+        if issue.startswith("路线「"):
+            rules.append("一手材料索引或链接不完整")
+        elif issue.startswith("出现未由证据"):
+            rules.append("未溯源链接")
+        elif re.fullmatch(r"[\u4e00-\u9fff0-9A-Za-z ，；–、]+", issue):
+            rules.append(issue)
+        else:
+            rules.append("发表契约未通过")
+    run_audit.event("weekly_route_validation", stage, candidate.key + "：" + "；".join(rules))
+
+
+def _normalize_route_markup(content, candidate):
+    """Repair layout, not claims. All original URLs still pass the strict gate."""
+    value = re.sub(r"^##\s+([^\n]+)", r"### \1", content.strip(), count=1)
+    value = re.sub(r"(?m)^讨论势能判断[：:]", "**讨论势能判断：**", value)
+    urls = {primary_material_url(item) for item in _primary_sources(candidate)}
+    if len(urls) == 1:
+        url = next(iter(urls))
+        if url and _normalized_url(url) not in _markdown_link_targets(value):
+            # The single verified primary is unambiguous. Don't hide a
+            # different/guessed URL, or synthesize a historical uptake link.
+            value += f"\n\n[一手原文]({url})"
+    return value
+
+
 def _route_draft_violations(
     content: str, candidate: ParadigmCandidate
 ) -> list[str]:
@@ -949,17 +984,8 @@ def _route_draft_violations(
             violations.append(
                 "历史路线更新没有原样附上本期实质承接证据 Markdown 链接"
             )
-    people = [
-        profile.name
-        for profile in _report_researchers(candidate)
-        if profile.name.strip()
-    ]
-    organization = verified_organization_attribution(candidate)
-    attributable = [*people]
-    if organization:
-        attributable.append(organization["name"])
-    if attributable and not any(value in content for value in attributable):
-        violations.append("路线正文没有交代已核验的关键推动者或发布组织")
+    # A person need not appear twice. The assembled artifact (including the
+    # deterministic byline/contact index) still checks verified coverage.
     violations.extend(_ungrounded_url_violations(value, [candidate]))
     return violations
 
@@ -1801,10 +1827,7 @@ def _covers_researchers(
             if profile.name
         )
         organization = verified_organization_attribution(candidate)
-        # Route-level drafting accepts either a selected person or the verified
-        # publishing organization.  The full-report gate must use the same
-        # attribution contract; the deterministic person index below still
-        # lists every verified key profile and its completed contact lookup.
+        # The deterministic index counts; prose need not repeat these names.
         if organization:
             by_route[route].add(organization["name"])
     if not candidates:
