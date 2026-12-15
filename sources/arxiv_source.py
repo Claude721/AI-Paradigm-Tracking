@@ -65,6 +65,7 @@ class ArxivSource(BaseSource):
     ):
         self.max_results = max_results
         self.query_result_limit = query_result_limit
+        self.saturated_windows = 0
         self.lookback_days = max(lookback_days, 1)
         self.high_signal_lookback_days = max(
             high_signal_lookback_days or self.lookback_days,
@@ -108,6 +109,7 @@ class ArxivSource(BaseSource):
         return self.reference_time or research_now()
 
     async def fetch(self) -> list[RawProject]:
+        self.saturated_windows = 0
         self.executed_query_groups = set()
         self.failed_query_groups = set()
         self.executed_recall_lanes = set()
@@ -273,6 +275,7 @@ class ArxivSource(BaseSource):
             key=lambda item: (
                 int(nonnegative_number(item.extra.get("origin_priority", 0))),
                 item.created_at or "",
+                item.url,
             ),
             reverse=True,
         )
@@ -321,6 +324,7 @@ class ArxivSource(BaseSource):
             "high_signal_lookback_days": self.high_signal_lookback_days,
             "technical_query_false_positives": self.technical_query_false_positives,
             "query_result_limit": self.query_result_limit,
+            "saturated_windows": self.saturated_windows,
             "exhaustive": self.query_result_limit is None and self.max_results is None,
         }
 
@@ -376,7 +380,12 @@ class ArxivSource(BaseSource):
             return []
         # 这是传输分页大小，不是候选总量阈值。使用 500 条/页
         # 减少请求与串行 RTT；通过车道语义闸门的结果都会入库等待 Rubric。
-        page_size = min(result_limit, 500) if result_limit else 500
+        # The weekly target controls when to stop fetching another page.
+        # Request a broader transport page at the same call count and keep
+        # the full returned page for our own ranking. Explicit safety limits
+        # (e.g. a single-source probe) remain strict.
+        soft = bool(result_limit and self.query_result_limit == result_limit and not self.max_results)
+        page_size = min(result_limit * (2 if soft else 1), 500) if result_limit else 500
         start = 0
         results: list[RawProject] = []
         seen_pages: set[tuple[str, ...]] = set()
@@ -388,7 +397,7 @@ class ArxivSource(BaseSource):
             )
             if result_limit and remaining <= 0:
                 break
-            request_size = min(page_size, remaining) if result_limit else page_size
+            request_size = min(page_size, remaining) if result_limit and not soft else page_size
             response = await self._request(
                 client, query, request_size, start=start
             )
@@ -424,8 +433,11 @@ class ArxivSource(BaseSource):
             )
             if entry_count < request_size or reached_cutoff:
                 break
+            if soft and len(results) >= result_limit:
+                self.saturated_windows += 1
+                break
             start += request_size
-        if result_limit:
+        if result_limit and not soft:
             return results[:result_limit]
         return results
 

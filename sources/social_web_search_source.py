@@ -23,7 +23,7 @@ from paradigms.models import (
 
 logger = logging.getLogger(__name__)
 TAVILY_SEARCH_API = "https://api.tavily.com/search"
-SEARCH_IDENTITY_VERSION = 3
+SEARCH_IDENTITY_VERSION = 4
 
 
 class SocialWebSearchClient:
@@ -150,7 +150,7 @@ class SocialWebSearchClient:
             "retained_result_count": len(results),
             "filtered_result_count": len(payload["results"]) - len(results),
             "request_id": str(payload.get("request_id") or "")[:200],
-            "query_kind": "work_identity_bound_v3",
+            "query_kind": "work_identity_bound_v4",
         }
         usage = payload.get("usage")
         if isinstance(usage, dict) and type(usage.get("credits")) is int and usage["credits"] >= 0:
@@ -291,7 +291,10 @@ def _result_is_related(
     work_title: str,
     text: str,
 ) -> bool:
-    return bool(work_reference_reason(candidate, text))
+    from paradigms.work_identity import alias_reason
+    return bool(work_reference_reason(candidate, text)) or any(
+        alias_reason(o, text) == "project_name_lead" for o in candidate.evidence
+        if o.evidence_type in ORIGIN_EVIDENCE_TYPES)
 
 
 _GENERIC_TITLE_WORDS = frozenset({"a", "an", "the", "and", "or", "for", "of", "to", "in", "on",
@@ -334,10 +337,19 @@ def work_reference_reason(candidate, text):
                 and any(len(_normalize(name)) >= 8 and _normalize(name) in normalized
                         for name in origin.authors)):
             return "author_and_work_terms"
+        from paradigms.work_identity import alias_reason
+        if (reason := alias_reason(origin, text)) == "declared_project_url":
+            return reason
     return ""
 
 
 def _work_query(candidate, title, identifier):
+    from paradigms.work_identity import declared
+    for item in candidate.evidence:
+        if item.evidence_type in ORIGIN_EVIDENCE_TYPES and item.title == title:
+            pages, name = declared(item)
+            if name:
+                return _clean_query(f"{name} {identifier} {pages[0]}")
     if identifier:
         return _clean_query(f"{identifier} {title[:160]}")
     origin = next((item for item in candidate.evidence if item.evidence_type in ORIGIN_EVIDENCE_TYPES), None)

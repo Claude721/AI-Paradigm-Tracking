@@ -68,6 +68,11 @@ class OfficialQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ["/research", "/research/b"])
         self.assertEqual(second.page_coverage[INDEX]["detail_cached"], 1)
 
+    async def test_provider_listing_order_is_not_detail_priority(self):
+        self.names = ["b", "a"]
+        await self.fetch(limit=1)
+        self.assertEqual(self.calls, ["/research", "/research/a"])
+
     async def test_failed_first_detail_does_not_starve_peer_or_disappear(self):
         self.fail.add("a")
         first, _ = await self.fetch(limit=1)

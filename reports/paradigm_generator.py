@@ -846,6 +846,14 @@ def _editorial_frame_payload(
     }
 
 
+def _internal_score(text):
+    # Keep the internal-score ban. A named public benchmark with a pair of
+    # decimal measurements is a comparison, not a ranking of this route.
+    clean = re.sub(r"(?i)(?<![\w-])[a-z][a-z0-9_-]*bench(?:mark)?\s*总分\s*[:：]?\s*"
+                   r"\d+\.\d+\s*(?:对比?|vs\.?|相比)\s*\d+\.\d+", "", text)
+    return bool(re.search(r"(?:总分|新颖性得分|趋势得分|声量得分)\s*[:：]?\s*\d", clean))
+
+
 def _editorial_frame_violations(content: str) -> list[str]:
     value = content.strip()
     memo_match = re.search(
@@ -866,7 +874,7 @@ def _editorial_frame_violations(content: str) -> list[str]:
         violations.append("开篇框架越权生成路线正文")
     if re.search(r"(?m)^\s*\|.+\|\s*$", value):
         violations.append("开篇框架出现表格")
-    if re.search(r"(?:总分|新颖性得分|趋势得分|声量得分)\s*[:：]?\s*\d", value):
+    if _internal_score(value):
         violations.append("开篇框架出现内部评分")
     if _has_long_english_excerpt(value):
         violations.append("开篇框架出现英文原文长句或成段摘录")
@@ -955,7 +963,7 @@ def _route_draft_violations(
         violations.append("必须且只能包含一段讨论势能判断")
     if re.search(r"(?m)^\s*\|.+\|\s*$", value):
         violations.append("出现表格")
-    if re.search(r"(?:总分|新颖性得分|趋势得分|声量得分)\s*[:：]?\s*\d", value):
+    if _internal_score(value):
         violations.append("出现内部评分")
     if _has_long_english_excerpt(value):
         violations.append("出现英文原文长句或成段摘录")
@@ -1141,9 +1149,7 @@ def _editorial_violations(
     memo = memo_match.group(1) if memo_match else ""
     memo_chinese_characters = len(re.findall(r"[\u4e00-\u9fff]", memo))
     contains_table = bool(re.search(r"(?m)^\s*\|.+\|\s*$", content))
-    has_numeric_score = bool(
-        re.search(r"(?:总分|新颖性得分|趋势得分|声量得分)\s*[:：]?\s*\d", content)
-    )
+    has_numeric_score = _internal_score(content)
     researcher_coverage = _covers_researchers(content, candidates or [])
     violations = []
     if len(content.strip()) < 400 and not weekly:
@@ -1427,6 +1433,8 @@ def _attribution_boundary(candidate: ParadigmCandidate) -> str:
         outcomes.append("部分补充身份检索未执行或未配置")
     if any(p.attribution_analysis_status == "not_executed" for p in pending):
         outcomes.append("人物履历补充未执行，具体原因保留在检索记录中")
+    if not outcomes:
+        outcomes.append("仅列已核验信息，不推断其他成员贡献")
     return "未能可靠归因全部关键人物；" + "；".join(outcomes) + "。保留未知，不影响技术判断。"
 
 
@@ -1492,12 +1500,13 @@ def _attach_researcher_index(
                         "负责人；"
                         f"[核验发布入口](<{organization['source_url']}>)。"
                     )
-            for boundary in dict.fromkeys(boundaries[route]):
-                lines.append("- " + boundary)
+            if not organization_entries and not any(f.affiliations for f in authorship.get(route, [])):
+                for boundary in dict.fromkeys(boundaries[route]):
+                    lines.append("- " + boundary)
             lines.append("")
             continue
         for profile in profiles[: config.PARADIGM_KEY_RESEARCHER_LIMIT]:
-            affiliation = profile.current_affiliation or "机构待进一步核验"
+            affiliation = f"（当前任职：{_markdown_label(profile.current_affiliation)}）" if profile.current_affiliation else ""
             background = (
                 profile.background_summary
                 or profile.research_trajectory
@@ -1525,7 +1534,7 @@ def _attach_researcher_index(
                 if notes:
                     lookup_text = "；检索记录：" + "、".join(notes)
             entry = (
-                f"- **{_markdown_label(profile.name)}**（{_markdown_label(affiliation)}）："
+                f"- **{_markdown_label(profile.name)}**{affiliation}："
                 f"{_markdown_label(background)}；公开联系：{contact_text}"
                 f"{lookup_text}。"
             )
@@ -1540,7 +1549,7 @@ def _attach_researcher_index(
                          "本次不展示履历和联系入口；原文署名独立保留，不影响技术判断。")
             lines.append(entry)
         for boundary in dict.fromkeys(boundaries[route]):
-            if boundary.startswith("未能"):
+            if boundary.startswith("未能") and not authorship.get(route):
                 lines.append("- " + boundary)
         lines.append("")
 

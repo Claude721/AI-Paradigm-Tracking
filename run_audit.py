@@ -307,8 +307,22 @@ def _render_markdown(payload: dict[str, Any]) -> str:
             if qualification.get("report_preview_screen_out_retained"):
                 lines.append(f"  - {qualification['report_preview_screen_out_retained']} 份正式报告的简介预筛建议排除，但仍保留取材资格；未计入排除数。")
         author_selection = selection.get("paper_author_selection") or {}
+        census = selection.get("work_census") or {}
+        if census:
+            lines.extend([
+                f"- 工作盘点 {census['total']} 条（含轮转），逐对象去向：{census['outcomes']}。",
+                f"- 调度依据（可重叠，非技术结论）：{census['priority_reasons']}。",
+                f"- 研究依据：{census['signals']}。未轮到核验/取证不计淘汰；逐条记录见状态库 work_reviews。",
+            ])
+            allocation = census.get("allocation") or {}
+            if "overflow" in allocation:
+                lines.extend([
+                    f"- 作者核验：计划 {allocation['identity_planned']} 项，实际 {allocation['identity_requests']} 次 GET（含重定向）；优先线索仍待查 {allocation['identity_priority_wait']}，其中最高档 {allocation['identity_top_wait']}。",
+                    f"- 内部排位：核验通过 {allocation['verified']}，计划联网取证 {allocation['preflight']}，仅复核已有事件 {allocation['local_only']}，摘要对照补查 {allocation['comparison_probes']}。",
+                    f"- 研究基准 {allocation['base']}，符合取材条件 {allocation['eligible']}，其中高优 {allocation['priority']}，入队 {allocation['selected']}（超基准 {allocation['overflow']}）。入队不代表研究完成或已交付。",
+                ])
         if author_selection:
-            lines.append(f"- 论文作者前置验收：{author_selection.get('counts', {})}；无取材凭据的论文不送模型，不计技术淘汰。")
+            lines.append(f"- 论文作者前置验收及其他原点发布者核验：{author_selection.get('counts', {})}；无取材凭据不送模型，不计技术淘汰。")
             bases = author_selection.get("verified_by_basis") or {}
             if bases:
                 lines.append(f"  - 关键作者署名证据通过 {bases.get('key_author', 0)} 篇；"

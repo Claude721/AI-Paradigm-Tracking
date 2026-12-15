@@ -177,6 +177,12 @@ class ParadigmStore:
         # would implicitly commit and release this lock between migrations.
         with self.transaction(), self._connect() as conn:
             for statement in (
+                """CREATE TABLE IF NOT EXISTS work_reviews (
+                    campaign TEXT NOT NULL, fingerprint TEXT NOT NULL, revision TEXT NOT NULL,
+                    reviewed TEXT NOT NULL, outcome TEXT NOT NULL, author_id TEXT NOT NULL,
+                    work_id TEXT NOT NULL, domains TEXT NOT NULL, receipt TEXT NOT NULL,
+                    PRIMARY KEY(campaign, fingerprint))""",
+                "CREATE INDEX IF NOT EXISTS work_review_rotation ON work_reviews(fingerprint,reviewed)",
                 """
                 CREATE TABLE IF NOT EXISTS evidence_state (
                     fingerprint TEXT PRIMARY KEY,
@@ -614,6 +620,69 @@ class ParadigmStore:
             rejection_sources=rejection_sources,
             stale_revision_count=stale_count,
         )
+
+    def work_memory(self, before):
+        """Only earlier snapshots; a title/name is never a person identifier."""
+        visited, authors = {}, {}
+        with self._connect() as conn:
+            rows = conn.execute("""SELECT fingerprint, revision, reviewed, author_id, work_id, domains,
+                outcome FROM work_reviews WHERE reviewed < ? ORDER BY reviewed""", (before.isoformat(),))
+            for fp, revision, reviewed, author, work, domains, outcome in rows:
+                if outcome not in {"identity_wait", "opportunity_wait"}:
+                    visited[(fp, revision)] = reviewed
+                if author and work:
+                    for domain in json.loads(domains):
+                        authors.setdefault((author, domain), set()).add(work)
+        return visited, authors
+
+    def revisit_origins(self, excluded, limit, *, reference_time=None, window_days=7):
+        """Rotate unanalysed snapshots, without modifying first/last seen or publication dates."""
+        with self._connect() as conn:
+            base = """SELECT e.fingerprint,o.source_payload_json
+                FROM evidence_state e JOIN origin_research_state o ON e.fingerprint=o.fingerprint
+                LEFT JOIN (SELECT fingerprint, MAX(reviewed) AS seen FROM work_reviews GROUP BY fingerprint) r
+                  ON r.fingerprint=e.fingerprint
+                WHERE e.last_analyzed_at IS NULL AND NOT EXISTS
+                    (SELECT 1 FROM paradigm_evidence pe WHERE pe.fingerprint=e.fingerprint)"""
+            priority = []
+            if reference_time and limit >= 3:
+                # Older states have no agenda yet. Re-evaluate recent metadata
+                # without pretending a stored article is a new publication.
+                from paradigms.research_agenda import Agenda
+                recent = conn.execute(base + """
+                    AND e.first_seen_at BETWEEN ? AND ?
+                    ORDER BY r.seen ASC, e.first_seen_at DESC, e.fingerprint""",
+                    ((reference_time - timedelta(days=window_days*3)).isoformat(), reference_time.isoformat()))
+                items = [technical_evidence_from_dict(json.loads(raw)) for fp,raw in recent if fp not in excluded]
+                agenda = Agenda(items, options=dict(reference_time=reference_time, ordinary_days=window_days,
+                    days=window_days*3, include_recent_arxiv_revisions=True), store=self)
+                priority = [i for i in agenda.rank(items)
+                            if {"named_project", "tracked_direction", "primary_report"}.intersection(
+                                agenda.rows[i.fingerprint]["reasons"])][:limit//3]
+            skip = set(excluded) | {i.fingerprint for i in priority}
+            rows = conn.execute(base + """
+                ORDER BY r.seen IS NOT NULL, r.seen ASC, e.first_seen_at ASC, e.fingerprint
+                LIMIT ?""", (len(skip)+limit,))
+            result = list(priority)
+            for fp, value in rows:
+                if fp in skip:
+                    continue
+                result.append(technical_evidence_from_dict(json.loads(value)))
+                if len(result) >= limit:
+                    break
+            for item in result:
+                item.raw["rotation_revision"] = item.source_revision
+                for key in ("event_recall_key", "explicit_seed", "research_focus"):
+                    item.raw.pop(key, None)
+        return result
+
+    def checkpoint_work_reviews(self, campaign, reviewed, rows):
+        with self._connect() as conn:
+            conn.executemany("""INSERT INTO work_reviews VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(campaign,fingerprint) DO NOTHING""", [
+                (campaign, fp, r["revision"], reviewed.isoformat(), r["outcome"], r["author_id"],
+                 r["work_id"], json.dumps(r["domains"]), json.dumps(r, ensure_ascii=False))
+                for fp, r in rows.items()])
 
     def load_pending_origins(
         self,

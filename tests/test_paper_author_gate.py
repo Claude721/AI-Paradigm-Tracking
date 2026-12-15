@@ -142,6 +142,9 @@ class PaperAuthorGateTests(unittest.IsolatedAsyncioTestCase):
         old.published_at = (NOW - timedelta(days=45)).isoformat()
         old.raw.update(updated_at=(NOW - timedelta(days=2)).isoformat(), arxiv_id="2610.00001v2")
         essay.evidence_type = EvidenceType.CONCEPT_ESSAY
+        essay.source = "lesswrong"
+        essay.url = "https://www.lesswrong.com/posts/abc123/a-new-mechanism"
+        essay.raw["author_roles"] = {essay.authors[0]: "论坛文章作者/机制提出者"}
         observed = []
         def handler(request):
             observed.append(request.url.path)

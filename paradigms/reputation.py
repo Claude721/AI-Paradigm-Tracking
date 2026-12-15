@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from functools import lru_cache
 from urllib.parse import urlparse
 
 import config
@@ -25,17 +26,19 @@ _PUBLIC_RESEARCH_HOSTS = {
 }
 
 
+@lru_cache(maxsize=16384)
 def normalize_entity_name(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value or "").casefold()
     normalized = re.sub(r"[^\w\u3400-\u9fff]+", " ", normalized)
     return re.sub(r"\s+", " ", normalized).strip()
 
 
-def _segments(value: str) -> set[str]:
+@lru_cache(maxsize=16384)
+def _segments(value: str) -> frozenset[str]:
     raw_parts = re.split(r"[,;|\n]+", value or "")
     normalized = {normalize_entity_name(part) for part in raw_parts}
     normalized.add(normalize_entity_name(value))
-    return {part for part in normalized if part}
+    return frozenset(part for part in normalized if part)
 
 
 def exact_alias_match(value: str, alias: str) -> bool:

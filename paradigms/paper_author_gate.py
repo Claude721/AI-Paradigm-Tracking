@@ -14,7 +14,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from database.origin_state import source_signature
-from paradigms.authorship import individual_name, parse_authorship_html, source_authorship
+from paradigms.authorship import FRONT_END, numbered_byline, individual_name, parse_authorship_html, source_authorship
 from paradigms.models import EvidenceType, ORIGIN_EVIDENCE_TYPES
 from paradigms.reputation import normalize_entity_name
 from paradigms.researcher_identity import normalized_person_name
@@ -33,7 +33,7 @@ _TEAM_OWNERS = {login.casefold(): name for login, name in {
     **PAPER_TEAM_REPOSITORY_OWNERS,
 }.items()}
 _HEADER_LIMIT = 256 * 1024
-_ABSTRACT = re.compile(r'<(?:div|section)\b[^>]*class=["\'][^"\']*\bltx_abstract\b', re.I)
+_ABSTRACT = FRONT_END
 _TITLE = re.compile(r'<title\b[^>]*>([^<]+)</title\s*>', re.I)
 _INSTITUTION = re.compile(r"\b(?:university|universit\w+|institute|college|laborator\w+|research|labs?|academ\w+|inc|ltd|nvidia|google|meta|microsoft|openai|anthropic)\b|大学|研究院|研究所|实验室", re.I)
 _KEY_ROLE = re.compile(r"首位|第一|共同贡献|核心贡献|通讯|corresponding|equal contribution|lead", re.I)
@@ -217,9 +217,12 @@ def _record_proof(item, graph_proof):
 
 def _header_proof(item, header, url):
     title = _TITLE.search(header)
-    if not title or normalized_person_name(unescape(title[1])) != normalized_person_name(item.title):
+    aligned = title and normalized_person_name(unescape(title[1])) == normalized_person_name(item.title)
+    parsed = parse_authorship_html(header, require_individual_affiliation=True) if aligned else None
+    if not parsed or not parsed["authors"]:
+        parsed = numbered_byline(header, expected_title=item.title) or parsed
+    if not parsed:
         return {"status": "unverified", "reason": "paper_title_not_aligned"}
-    parsed = parse_authorship_html(header, require_individual_affiliation=True)
     names = _names(item)
     # A hydrated collective header can hide the pre-hydration author list.
     # Extra names may match only a fresh explicit author/affiliation pair;
@@ -281,12 +284,18 @@ def _collective_project(item, header, front):
     return None
 
 
+IDENTITY_BASE = 48
+DEPENDENCY_RESERVE = 16
+
+
 class PaperAuthorGate:
-    def __init__(self, cache=None, *, request_limit=64, concurrency=4, transport=None,
+    def __init__(self, cache=None, *, request_limit=None, concurrency=4, transport=None,
                  allow_team_repository=True):
         self.cache, self.transport = cache, transport
         self.allow_team_repository = allow_team_repository
-        self.request_limit = request_limit
+        self._fixed_limit = request_limit
+        self._selection_throttled = False
+        self.request_limit = IDENTITY_BASE + DEPENDENCY_RESERVE if request_limit is None else request_limit
         self.requests = 0
         self._semaphore = asyncio.Semaphore(concurrency)
         self._results = {}
@@ -294,6 +303,9 @@ class PaperAuthorGate:
         self._source_receipts = {}
 
     def reset(self):
+        self._selection_throttled = False
+        if self._fixed_limit is None:
+            self.request_limit = IDENTITY_BASE + DEPENDENCY_RESERVE
         self.requests = 0
         self._results.clear()
         self._cache_misses.clear()
@@ -303,17 +315,24 @@ class PaperAuthorGate:
         key = (item.fingerprint, item.source_revision)
         if key in self._source_receipts:
             return self._source_receipts[key]  # Explicit None revokes a withdrawn receipt.
-        return openalex_authorship(item)
+        try:
+            return openalex_authorship(item)
+        except (TypeError, ValueError, AttributeError):
+            return None  # Malformed source metadata cannot supply a positive proof.
 
     def _key(self, item):
         return _identity(item, self._graph_proof(item))
 
-    def result(self, item):
+    def result(self, item, *, prefetched=None):
+        if item.evidence_type in ORIGIN_EVIDENCE_TYPES and item.evidence_type != EvidenceType.PRIMARY_PAPER:
+            from .work_identity import publisher_proof
+            return publisher_proof(item) or {"status": "unverified", "reason": "no_bound_publisher_or_byline"}
         if item.evidence_type != EvidenceType.PRIMARY_PAPER:
             return {"status": "not_applicable"}
         key = self._key(item)
         if key not in self._results and key not in self._cache_misses:
-            cached = self.cache.cache_get(POLICY, key) if self.cache else None
+            cached = (prefetched.get(key) if prefetched is not None else
+                      self.cache.cache_get(POLICY, key) if self.cache else None)
             if (isinstance(cached, dict) and cached.get("status") == "verified" and cached.get("institutions")
                     and (cached.get("author") or (cached.get("basis") == VERIFIED_COLLECTIVE
                          and cached.get("team") and cached.get("repository")))):
@@ -357,22 +376,43 @@ class PaperAuthorGate:
         if result["status"] == "verified" and self.cache:
             self.cache.cache_save(POLICY, key, result)
 
-    async def check(self, items, deadline, *, request_limit=None):
+    async def check(self, items, deadline, *, request_limit=None, identity_plan=None):
         """No HTML, emails, credentials or technical judgments in gate receipts."""
         items = [item for item in items if item.evidence_type == EvidenceType.PRIMARY_PAPER]
         reader = getattr(getattr(self.cache, "store", None), "load_paper_author_receipts", None)
         versioned = {item.fingerprint for item in items if item.source_revision}
         if versioned and callable(reader):
             self._source_receipts.update(reader(versioned))
+        bulk = getattr(self.cache, "cache_get_many", None)
+        prefetched = bulk(POLICY, [self._key(i) for i in items]) if callable(bulk) else None
         pending = {}
         for item in items:
             key = self._key(item)
-            if self.result(item)["status"] != "not_executed":
+            if self.result(item, prefetched=prefetched)["status"] != "not_executed":
                 continue
             if proof := _record_proof(item, self._graph_proof(item)):
                 self._save(item, proof)
             else:
                 pending.setdefault(key, item)
+        if identity_plan is not None:
+            # Plan only misses that could actually be served. A graph/cache
+            # hit or an unsupported locator must not crowd out another work.
+            possible = []
+            for item in pending.values():
+                if arxiv_identifier(item):
+                    possible.append(item)
+                else:
+                    self._save(item, {"status": "unverified", "reason": "no_supported_byline_source"})
+            plan = identity_plan(possible)
+            planned = {i.fingerprint for i in plan}
+            for item in possible:
+                if item.fingerprint not in planned:
+                    self._save(item, {"status": "not_executed", "reason": "identity_request_limit"})
+            pending = {i.fingerprint: i for i in plan}
+            selection_limit = max(IDENTITY_BASE, len(plan))
+            request_limit = selection_limit if request_limit is None else min(selection_limit, request_limit)
+            if self._fixed_limit is None:
+                self.request_limit = max(self.request_limit, request_limit + DEPENDENCY_RESERVE)
         if not pending:
             return
         stop = min(deadline, time.monotonic() + 45)
@@ -384,11 +424,15 @@ class PaperAuthorGate:
                     arxiv_id = arxiv_identifier(item)
                     if not arxiv_id:
                         result = {"status": "unverified", "reason": "no_supported_byline_source"}
+                    elif self._selection_throttled:
+                        result = {"status": "not_executed", "reason": "identity_rate_limited"}
                     elif stop <= time.monotonic():
                         result = {"status": "not_executed", "reason": "identity_time_limit"}
                     else:
                         try:
                             result = await asyncio.wait_for(self._visit(client, item, arxiv_id, cap), stop - time.monotonic())
+                            if identity_plan is not None and result.get("reason") == "http_429":
+                                self._selection_throttled = True
                         except Exception as exc:
                             result = {"status": "unavailable", "reason": type(exc).__name__}
                     self._save(item, result)

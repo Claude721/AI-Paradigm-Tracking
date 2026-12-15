@@ -246,6 +246,64 @@ class _BylineHTML(HTMLParser):
         self.stack[-1].children.append(data)
 
 
+FRONT_END = re.compile(
+    r'<(?:div|section)\b[^>]*class=["\'][^"\']*\bltx_abstract\b'
+    r'|<(?:span|strong|b|h[1-6]|p)\b[^>]*>\s*Abstract\s*[:.]?\s*</(?:span|strong|b|h[1-6]|p)>', re.I)
+
+
+def numbered_byline(header, *, expected_title=""):
+    """Custom title pages: only adjacent author/definition paragraphs above abstract.
+
+    No ordinal guesses. A superscript must have exactly one explicit definition.
+    """
+    parser = _BylineHTML()
+    parser.feed(header)
+    blocks = [node for node in parser.root.walk() if node.tag in {"p", "h1", "h2"}]
+    def normalized(text):
+        return " ".join(text.split()).casefold()
+    def tokens(node):
+        if node.tag == "sup":
+            yield "[" + re.sub(r"\s", "", node.text()) + "]"
+        elif node.tag == "br":
+            yield "\n"
+        elif node.tag not in {"script", "style", "svg"}:
+            for child in node.children:
+                if isinstance(child, str):
+                    yield child.replace("\n", " ")
+                else:
+                    yield from tokens(child)
+
+    for i in range(1, len(blocks) - 1):
+        if expected_title and normalized(blocks[i-1].text()) != normalized(expected_title):
+            continue
+        if not any(n.tag == "sup" for n in blocks[i].walk()):
+            continue
+        line = "".join(tokens(blocks[i]))
+        defs = {}
+        for row in "".join(tokens(blocks[i+1])).splitlines():
+            found = re.fullmatch(r"\s*\[([1-9]\d?)\]\s*(.{2,180})", row)
+            if found:
+                defs.setdefault(found[1], set()).add(_clean_affiliation(found[2]))
+        if not defs:
+            continue
+        names, mapping, roles = [], {}, {}
+        for match in re.finditer(r"([^\[\]]+)\[(\d[\d,∗*†‡]*)\]", line):
+            name = individual_name(" ".join(match[1].strip(" ,，\n").split()))
+            if not name or name in names:
+                continue
+            names.append(name)
+            ids = re.findall(r"\d+", match[2])
+            mapping[name] = [next(iter(defs[k])) for k in ids if len(defs.get(k, ())) == 1 and "" not in defs[k]]
+            note = blocks[i+2].text() if i+2 < len(blocks) else ""
+            if re.search(r"[∗*]", match[2]) and re.search(r"[∗*]\s*equal contribution", note, re.I):
+                roles[name] = "共同第一作者"
+            if "†" in match[2] and re.search(r"†\s*corresponding author", note, re.I):
+                roles[name] = "通讯作者"
+        if names and any(mapping.values()):
+            return {"authors": names, "author_affiliations": mapping, "author_roles": roles}
+    return None
+
+
 def parse_authorship_html(html, *, require_individual_affiliation=False):
     """Parse explicit author containers and affiliation refs, not page prose."""
     parser = _BylineHTML()
@@ -326,4 +384,8 @@ def parse_authorship_html(html, *, require_individual_affiliation=False):
     if re.search(r"(?:contributed equally|equal contribution|equal contributors)", header, re.I):
         for name in starred:
             roles[name] = "共同第一作者" + ("/通讯作者" if roles.get(name) == "通讯作者" else "")
+    if not names and not require_individual_affiliation and (end := FRONT_END.search(html)):
+        fallback = numbered_byline(html[:end.start()])
+        if fallback:
+            return fallback
     return {"authors": names, "author_affiliations": mapping, "author_roles": roles}

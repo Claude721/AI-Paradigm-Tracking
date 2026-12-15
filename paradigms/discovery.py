@@ -163,6 +163,8 @@ class ParadigmDiscovery:
             value = {field: getattr(source, field) for field in ("lookback_days", "high_signal_lookback_days", "seed_arxiv_ids", "venues", "searches", "pages", "organizations", "feed_base_url") if hasattr(source, field)}
             if include_adapters:
                 value["origin_input_policy"] = hashlib.sha256(Path(__file__).with_name("publication.py").read_bytes()).hexdigest()
+                if isinstance(source, ArxivSource):
+                    value["transport_window"] = [2, source.query_result_limit, source.max_results]
                 if isinstance(source, OfficialRepositoryReleaseSource):
                     root = Path(__file__).parent.parent / "sources"
                     value["publication_metadata_policy"] = hashlib.sha256(b"".join(
@@ -207,11 +209,12 @@ class ParadigmDiscovery:
         repository_coverage = self.official_repositories.coverage()
         if source_names is None or self.official_repositories.source_name in source_names:
             pages = batches[sources.index(self.priority_pages)]
-            roots = [
-                root for item in [*pages, *prior_announcements]
-                if isinstance(item, TechnicalEvidence) and _evidence_datetime(item.published_at)
-                for root in item.raw.get("linked_report_repositories") or []
-            ]
+            announcements = [item for item in [*pages, *prior_announcements]
+                             if isinstance(item, TechnicalEvidence) and _evidence_datetime(item.published_at)]
+            announcements.sort(key=lambda item: (
+                -_evidence_datetime(item.published_at).timestamp(), item.fingerprint))
+            roots = [root for item in announcements
+                     for root in sorted(item.raw.get("linked_report_repositories") or [])]
             if roots:
                 try:
                     reports, lookups, readme_failures = await self.official_repositories.resolve_announced_reports(roots, repository_batch)

@@ -44,6 +44,12 @@ def _direct_post(item):
         return False
     parsed = urlsplit(item.url)
     host = (parsed.hostname or "").casefold().removeprefix("www.")
+    if item.source == "publisher-news-feed":
+        from sources.direction_signal_source import REGISTRY
+        return (item.raw.get("relationship") == "published_headline"
+                and any(feed["url"] == item.raw.get("feed_url") and item.authors == [feed["name"]]
+                    and urlsplit(feed["url"]).hostname == parsed.hostname
+                    for feed in json.loads(REGISTRY.read_text(encoding="utf-8"))["media_feeds"]))
     if item.source == "hackernews":
         return host == "news.ycombinator.com" and parsed.path == "/item" and str(parse_qs(parsed.query).get("id", [""])[0]).isdigit()
     if item.source == "reddit":
@@ -90,7 +96,7 @@ def certify_diffusion(candidate):
             if origin.evidence_type not in ORIGIN_EVIDENCE_TYPES or not countable_evidence(candidate, origin):
                 continue
             match = work_reference(SimpleNamespace(evidence=[origin]), item)
-            if match in {"exact_work_title", "canonical_work_url", "stable_work_id"}:
+            if match in {"exact_work_title", "canonical_work_url", "stable_work_id", "declared_project_url"}:
                 matches[origin.fingerprint] = support_revision(origin)
                 reason = match
         if not matches and valid:
@@ -160,13 +166,16 @@ def event_signature(item):
 
 
 def recent_related_events(candidate, supporting, *, reference_time=None, window_days=7):
+    from .work_identity import alias_reason
     now = research_now(reference_time)
     cutoff = now - timedelta(days=max(window_days, 1))
     existing = {event_signature(x) for x in candidate.evidence}
     return [x for x in supporting if x.evidence_type not in ORIGIN_EVIDENCE_TYPES
             and (date := _evidence_datetime(x.published_at)) and cutoff <= date <= now
             and safe_public_contact_target("source", x.url) and event_signature(x) not in existing
-            and work_reference(candidate, x)]
+            and (work_reference(candidate, x) or any(
+                alias_reason(o, x.title) == "project_name_lead" for o in candidate.evidence
+                if o.evidence_type in ORIGIN_EVIDENCE_TYPES))]
 
 
 def history_recall_plan(candidates, supporting, *, limit, reference_time=None, window_days=7):

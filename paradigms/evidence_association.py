@@ -43,6 +43,11 @@ def references_origin(candidate, evidence):
             return True  # Recorded by the same publisher-owned README, not title similarity.
         if ids & _ids(origin):
             return True
+        if evidence.evidence_type in {EvidenceType.COMMUNITY_DISCUSSION, EvidenceType.SECONDARY_INTERPRETATION}:
+            from .work_identity import alias_reason
+            if not ids and alias_reason(origin, " ".join((evidence.title, evidence.summary, evidence.url,
+                    str(evidence.raw.get("referenced_url", ""))))) == "declared_project_url":
+                return True
         title = _normal(origin.title)
         words = re.findall(r"[^\W_]+", origin.title, re.UNICODE)
         if len(title) >= 20 and words and re.search(r"(?<!\w)" + r"[\W_]*".join(

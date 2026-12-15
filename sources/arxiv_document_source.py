@@ -41,7 +41,10 @@ class ArxivDocumentClient:
                 )
             return {"primary_document": "非 arXiv 原点，未执行 arXiv HTML 补水"}
         versionless = re.sub(r"v\d+$", "", arxiv_id)
-        url = f"https://arxiv.org/html/{versionless}"
+        version = str(evidence.raw.get("arxiv_id") or arxiv_id)
+        if not re.fullmatch(re.escape(versionless) + r"v\d+", version):
+            version = versionless
+        url = f"https://arxiv.org/html/{version}"
         try:
             async with httpx.AsyncClient(
                 timeout=35, follow_redirects=True
@@ -63,7 +66,7 @@ class ArxivDocumentClient:
             ):
                 return await self._hydrate_pdf(
                     evidence,
-                    versionless,
+                    version,
                     html_error=exc,
                 )
             return {

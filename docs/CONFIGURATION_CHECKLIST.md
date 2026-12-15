@@ -100,10 +100,10 @@ Run 39209247579 的 MAIN 选项为空，60 次综合全部 `finish_reason=length
 | SOURCING_LOOKBACK_DAYS | 7 | 普通发现与本期发布窗口；Actions 手动用 lookback_days |
 | PARADIGM_RECALL_OVERLAP_DAYS | 14 | 正式报告、重点研究者、官方入口回补 |
 | PARADIGM_BOOTSTRAP_LOOKBACK_DAYS | 14 | 冷启动也保持有界，不引入 60 天积压 |
-| PARADIGM_RESEARCH_ORIGIN_LIMIT | 48 | 完整原点研究名额，1–500；先保守预筛最多 4 倍名额/120 秒，再多来源轮转。预筛仍计 SUB 用量；已选路线的修订上游独立补审，不是深挖 Top-K |
+| PARADIGM_RESEARCH_ORIGIN_LIMIT | 48 | 工作查询、摘要对照补查与正式研究的软基准。高优工作按证据扩容，非费用上限；显式安全限额、时间及提供方保护独立生效 |
 | PARADIGM_RESEARCH_REFRESH_LIMIT | 4 | 无当前事件的后台历史轮询数，含旧 pending，0–50；0 只关闭轮询，不关闭当前传播事件召回 |
 | PARADIGM_MIN_PRIMARY_SOURCES | 2 | 一手发现通道广度目标，1–9；正式 v5 仅作诊断，Smoke 仍作入口验收门槛 |
-| PARADIGM_SOURCE_QUERY_LIMIT | 100 | arXiv 每查询原点上限，1–1000，仍保留各车道 |
+| PARADIGM_SOURCE_QUERY_LIMIT | 100 | arXiv 翻页目标。常规传输页大小 min(2 × 目标, 500)，已取整页纳入，显式发现安全限额除外 |
 | PARADIGM_SOURCE_PAGE_LIMIT | 2 | OpenAlex/OpenReview/已支持官方目录每查询分页上限，1–20；到限不是穷尽成功 |
 | PARADIGM_OFFICIAL_DETAIL_LIMIT | 6 | 每官方入口本进程新增详情上限，1–100 |
 
@@ -186,8 +186,8 @@ TAVILY_MONTHLY_CREDIT_LIMIT=1000
 | PARADIGM_RESEARCHER_PROFILE_LIMIT / PARADIGM_KEY_RESEARCHER_LIMIT | 6 / 3 |
 | PARADIGM_PRIORITY_AUTHOR_SWEEP_ENABLED | true |
 | PARADIGM_DIRECTION_SIGNALS_ENABLED | true；免费媒体/公开招聘/arXiv方向背景，独立于技术资格；不需要Key，入口失败不阻断交付 |
-| PARADIGM_RESEARCH_FOCUS_ENABLED | true；有界工作查询前移、同工作缓存供深挖复用，再按关注/投入或收益选材；无信号观察、执行错误pending，不是技术淘汰，无需新Secret |
-| PARADIGM_PAPER_AUTHOR_GATE_ENABLED | true；正式周报与单路线样本在论文首次模型阅读前核验本工作署名，关键作者有凭据或具名共同作者明确署名于已知机构即可进入下一步。无凭据保留待补；不改技术 Rubric。临时设 false 可回到旧取材方式，无新增 Secret |
+| PARADIGM_RESEARCH_FOCUS_ENABLED | 正式 Workflow 固定 true；本地可关闭作对照。查询与深挖复用，观察不是技术淘汰 |
+| PARADIGM_PAPER_AUTHOR_GATE_ENABLED | 正式及单路线 Workflow 固定 true；仅本地离线对照可关。论文、组织、博客和论坛按来源类型核验，不需要新 Key |
 | PARADIGM_AUTO_RESUME_ENABLED | false |
 | PARADIGM_AUTO_RESUME_MAX_RUNS / TOTAL_BUDGET_SECONDS / MAX_TOKENS | 4 / 14400 / 4000000 |
 

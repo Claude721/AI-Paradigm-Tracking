@@ -307,14 +307,14 @@ STAR_THRESHOLD: int = _env_int("STAR_THRESHOLD", 50)
 # 默认启用技术范式雷达；legacy 可回退到原有项目型 Deal Flow。
 PIPELINE_MODE: str = os.getenv("PIPELINE_MODE", "paradigm").strip().lower()
 
-# V0 is a bounded editorial research plan, not an exhaustive weekly census.
-# Origin/refresh limits and opportunity signals select work, never a technical
-# rejection. Selected, technically qualified hypotheses have no deep Top-K.
+# Weekly research uses a soft baseline, not an API Top-K or a spend ceiling.
+# Confirmed priority work may overflow; explicit safety/provider limits remain.
 PARADIGM_RESEARCH_ORIGIN_LIMIT: int = max(1, _env_int("PARADIGM_RESEARCH_ORIGIN_LIMIT", 48))
 # Compatibility attribute only. V3 never reads this to limit its cohort.
 PARADIGM_RESEARCH_DEEP_LIMIT: int = 0
 PARADIGM_RESEARCH_REFRESH_LIMIT: int = max(0, _env_int("PARADIGM_RESEARCH_REFRESH_LIMIT", 4))
 PARADIGM_MIN_PRIMARY_SOURCES: int = max(1, _env_int("PARADIGM_MIN_PRIMARY_SOURCES", 2))
+# arXiv pagination target. Keep the last page intact for internal ranking.
 PARADIGM_SOURCE_QUERY_LIMIT: int = max(1, _env_int("PARADIGM_SOURCE_QUERY_LIMIT", 100))
 PARADIGM_SOURCE_PAGE_LIMIT: int = max(1, _env_int("PARADIGM_SOURCE_PAGE_LIMIT", 2))
 PARADIGM_OFFICIAL_DETAIL_LIMIT: int = max(1, _env_int("PARADIGM_OFFICIAL_DETAIL_LIMIT", 6))

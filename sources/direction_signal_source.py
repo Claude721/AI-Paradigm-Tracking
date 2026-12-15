@@ -58,7 +58,7 @@ def _plain(value):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", str(value or "")))).strip()
 
 
-def parse_capital_feed(text, source, *, now, window_days=7):
+def parse_capital_feed(text, source, *, now, window_days=7, headlines=None):
     records = []
     for node in feed_nodes(text):
         title = feed_text(node, "title")
@@ -72,6 +72,14 @@ def parse_capital_feed(text, source, *, now, window_days=7):
         if date.tzinfo is None:
             continue
         url = feed_link(node, source["url"])
+        if (headlines is not None and title and _canonical_material_url(url)
+                and urlsplit(url).hostname == urlsplit(source["url"]).hostname
+                and now - timedelta(days=window_days) <= date <= now):
+            from paradigms.models import EvidenceType, TechnicalEvidence
+            headlines.append(TechnicalEvidence(source="publisher-news-feed",
+                evidence_type=EvidenceType.SECONDARY_INTERPRETATION, title=title[:280],
+                authors=[source["name"]], url=url, published_at=date.isoformat(),
+                raw={"feed_url": source["url"], "relationship": "published_headline"}))
         if (_CAPITAL.search(title + " " + summary[:300]) and _canonical_material_url(url)
                 and now - timedelta(days=window_days) <= date <= now):
             records.append({"kind": "reported_capital_event", "scope": "方向或组织背景，不证明当前机制承接",
@@ -144,6 +152,25 @@ class DirectionSignalClient:
         self._lock = asyncio.Lock()
         self._loaded = False
         self._media, self._jobs, self._cohorts, self._health = [], [], {}, {}
+        self._feed_attempts = set()
+        self._headlines = []
+
+    async def work_headlines(self):
+        """Reuse the same free feeds before history recall. Never fetch arbitrary post URLs."""
+        async with self._lock:
+            async with self.client_factory(timeout=8, follow_redirects=False) as client:
+                for source in self.registry["media_feeds"]:
+                    if source["url"] in self._feed_attempts:
+                        continue
+                    self._feed_attempts.add(source["url"])
+                    try:
+                        response = await self._get(client, source)
+                        self._media += parse_capital_feed(response.text, source, now=research_now(),
+                            window_days=research_days(), headlines=self._headlines)
+                        self._health[source["name"]] = "read_latest_slice_not_exhaustive"
+                    except Exception as exc:
+                        self._health[source["name"]] = "failed_" + type(exc).__name__
+        return list({record.url: record for record in self._headlines}.values()), dict(self._health)
 
     async def _get(self, client, source):
         response = await bounded_document_get(client, source["url"])
@@ -165,9 +192,10 @@ class DirectionSignalClient:
                             # Once per process, including failures; no repeated
                             # attempts multiplied by the number of candidates.
                             self._loaded = True
-                            self._health.update({source["name"]: "not_executed" for source in
-                                [*self.registry["media_feeds"], *self.registry["job_boards"]]})
                             for source in [*self.registry["media_feeds"], *self.registry["job_boards"]]:
+                                if source["url"] in self._feed_attempts:
+                                    continue
+                                self._health[source["name"]] = "not_executed"
                                 try:
                                     response = await self._get(client, source)
                                     if source in self.registry["media_feeds"]:

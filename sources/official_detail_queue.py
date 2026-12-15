@@ -110,7 +110,15 @@ class OfficialDetailQueue:
 
     def pending_links(self):
         from sources.priority_research_source import _ResearchLink
-        tasks = sorted((task for task in self.tasks.values() if task["status"] == "pending"), key=lambda task: task["attempts"])
+        from paradigms.models import _evidence_datetime
+
+        def priority(task):
+            link = task["link"]
+            date = _evidence_datetime(link["published_at"])
+            report = any(term in link["title"].casefold() for term in ("technical report", "技术报告"))
+            return (task["attempts"], not report, not date, -date.timestamp() if date else 0, link["url"])
+
+        tasks = sorted((task for task in self.tasks.values() if task["status"] == "pending"), key=priority)
         return [_ResearchLink(**task["link"]) for task in tasks]
 
     def _save_task(self, url, task):

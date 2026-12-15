@@ -9,6 +9,7 @@
 | [项目入口](../README.md) | 流程概览、本地与 Actions 入口 |
 | [项目规则](../CLAUDE.md) | 修改代码时不可破坏的约束；AGENTS.md 指向同一文件 |
 | [研究设计](PARADIGM_RADAR_DESIGN.md) | 机制、去重、承接、逐路线质量门及 v5 交付 |
+| [六层研究与历史回放](RESEARCH_AGENDA.md) | 工作身份、团队延续、取材依据、排队与只读回放 |
 | [配置清单](CONFIGURATION_CHECKLIST.md) | 双层模型、信源、窗口、费用与云端映射 |
 | [云端运行](CLOUD_AUTOMATION.md) | Workflow、状态恢复、邮件、制品与诊断 |
 | [受力分析后台交付](FORCE_PROJECT_HANDOFF.md) | 原周报与结构记录发送、专用凭据、独立云端补收及读回验收 |

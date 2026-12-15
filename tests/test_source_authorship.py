@@ -166,7 +166,9 @@ class AuthorshipDeliveryTests(unittest.TestCase):
         self.assertIn("Alice Chen", content)
         self.assertIn("Example University", content)
         self.assertIn("本工作署名机构", content)
-        self.assertIn("未执行或未完成", content)
+        self.assertIn("未执行或未完成", _attribution_boundary(restored))
+        self.assertNotIn("未执行或未完成", content)
+        self.assertNotIn("机构待进一步核验", content)
         self.assertNotIn("现有材料未能可靠归因到关键自然人", content)
         self.assertEqual(_ungrounded_url_violations(content, [restored]), [])
         for dossier in [_candidate_dossier(restored), _compact_route_dossier(restored)]:
