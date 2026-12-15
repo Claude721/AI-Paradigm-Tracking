@@ -129,7 +129,11 @@ class WeeklyPublicationTests(unittest.IsolatedAsyncioTestCase):
             await base()
             raise RuntimeError('offline late aggregate fault')
         process._run_research = crash_after_commit
-        stats = await process.run(reference_time=fixture.NOW)
+        # Assert the injected exception locally: the Actions Python matcher
+        # otherwise annotates this expected traceback as a real job error.
+        with self.assertLogs("agents.paradigm_orchestrator", level="ERROR") as captured:
+            stats = await process.run(reference_time=fixture.NOW)
+        self.assertIn("RuntimeError: offline late aggregate fault", "\n".join(captured.output))
         self.assertTrue(stats['research_stage_interrupted'])
         self.assertEqual(len(process.pending_delivery), 1)
         result, job, _ = await self.publish(process, stats)

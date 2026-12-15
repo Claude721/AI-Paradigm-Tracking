@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import time
+from collections import deque
 from html import unescape
 from html.parser import HTMLParser
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from paradigms.researcher_identity import normalized_person_name
 from research_watchlist import (OFFICIAL_GITHUB_ORGANIZATIONS, ORGANIZATIONS,
                                PAPER_AUTHOR_INSTITUTION_ALIASES, PAPER_TEAM_REPOSITORY_OWNERS)
 from sources.publication_dates import arxiv_identifier
+from sources.request_policy import retry_after_seconds
 
 POLICY = "paper-author-selection-v3"
 OPENALEX_AUTHORSHIP = "verified_openalex_authorship"
@@ -294,16 +296,18 @@ class PaperAuthorGate:
         self.cache, self.transport = cache, transport
         self.allow_team_repository = allow_team_repository
         self._fixed_limit = request_limit
-        self._selection_throttled = False
+        self._cooldowns = {}
         self.request_limit = IDENTITY_BASE + DEPENDENCY_RESERVE if request_limit is None else request_limit
         self.requests = 0
-        self._semaphore = asyncio.Semaphore(concurrency)
+        self._concurrency = max(1, concurrency)
+        self._dispatch_lock = asyncio.Lock()
+        self._reserved = 0
         self._results = {}
         self._cache_misses = set()
         self._source_receipts = {}
 
     def reset(self):
-        self._selection_throttled = False
+        self._cooldowns.clear()
         if self._fixed_limit is None:
             self.request_limit = IDENTITY_BASE + DEPENDENCY_RESERVE
         self.requests = 0
@@ -378,6 +382,10 @@ class PaperAuthorGate:
 
     async def check(self, items, deadline, *, request_limit=None, identity_plan=None):
         """No HTML, emails, credentials or technical judgments in gate receipts."""
+        async with self._dispatch_lock:
+            await self._check(items, deadline, request_limit=request_limit, identity_plan=identity_plan)
+
+    async def _check(self, items, deadline, *, request_limit, identity_plan):
         items = [item for item in items if item.evidence_type == EvidenceType.PRIMARY_PAPER]
         reader = getattr(getattr(self.cache, "store", None), "load_paper_author_receipts", None)
         versioned = {item.fingerprint for item in items if item.source_revision}
@@ -388,21 +396,28 @@ class PaperAuthorGate:
         pending = {}
         for item in items:
             key = self._key(item)
-            if self.result(item, prefetched=prefetched)["status"] != "not_executed":
+            prior = self.result(item, prefetched=prefetched)
+            # No retry loop. A later, independent visit can recheck only
+            # once the affected provider's cooldown has elapsed.
+            reason = prior.get("reason")
+            if reason in {"team_readme_http_429", "team_readme_rate_limited"}:
+                if self._cooling("raw.githubusercontent.com"):
+                    continue
+            elif reason == "http_429":
+                if self._cooling("arxiv.org"):
+                    continue
+            elif prior["status"] != "not_executed":
                 continue
             if proof := _record_proof(item, self._graph_proof(item)):
                 self._save(item, proof)
+            elif not arxiv_identifier(item):
+                self._save(item, {"status": "unverified", "reason": "no_supported_byline_source"})
             else:
                 pending.setdefault(key, item)
         if identity_plan is not None:
             # Plan only misses that could actually be served. A graph/cache
             # hit or an unsupported locator must not crowd out another work.
-            possible = []
-            for item in pending.values():
-                if arxiv_identifier(item):
-                    possible.append(item)
-                else:
-                    self._save(item, {"status": "unverified", "reason": "no_supported_byline_source"})
+            possible = list(pending.values())
             plan = identity_plan(possible)
             planned = {i.fingerprint for i in plan}
             for item in possible:
@@ -419,35 +434,79 @@ class PaperAuthorGate:
         cap = min(self.request_limit, request_limit) if request_limit is not None else self.request_limit
         async with httpx.AsyncClient(transport=self.transport, follow_redirects=False,
                                     timeout=8, headers={"User-Agent": "AI-Paradigm-Radar/3.4"}) as client:
-            async def one(item):
-                async with self._semaphore:
-                    arxiv_id = arxiv_identifier(item)
-                    if not arxiv_id:
-                        result = {"status": "unverified", "reason": "no_supported_byline_source"}
-                    elif self._selection_throttled:
-                        result = {"status": "not_executed", "reason": "identity_rate_limited"}
-                    elif stop <= time.monotonic():
-                        result = {"status": "not_executed", "reason": "identity_time_limit"}
-                    else:
-                        try:
-                            result = await asyncio.wait_for(self._visit(client, item, arxiv_id, cap), stop - time.monotonic())
-                            if identity_plan is not None and result.get("reason") == "http_429":
-                                self._selection_throttled = True
-                        except Exception as exc:
-                            result = {"status": "unavailable", "reason": type(exc).__name__}
-                    self._save(item, result)
+            await self._dispatch(client, deque(pending.values()), stop, cap)
 
-            await asyncio.gather(*(one(item) for item in pending.values()))
+    def _cooling(self, host):
+        return time.monotonic() < self._cooldowns.get(host, 0)
+
+    def _observe_limit(self, response):
+        if response.status_code == 429:
+            host = response.request.url.host
+            delay = retry_after_seconds(response.headers.get("Retry-After"))
+            # Don't sleep through the research budget or shorten Retry-After.
+            until = time.monotonic() + (60 if delay is None else max(1, delay))
+            self._cooldowns[host] = max(until, self._cooldowns.get(host, 0))
+
+    async def _dispatch(self, client, queue, stop, cap):
+        """Commit each free window in agenda order, before any response runs.
+
+        asyncio.wait_for can run an immediately-ready request inline or in a
+        separate task. Neither timing nor redirects may revoke a peer's slot.
+        """
+        active = set()
+
+        async def one(item):
+            self._reserved -= 1
+            remaining = stop - time.monotonic()
+            if remaining <= 0:
+                result = {"status": "not_executed", "reason": "identity_time_limit"}
+            else:
+                try:
+                    async with asyncio.timeout(remaining):
+                        result = await self._visit(client, item, arxiv_identifier(item), cap)
+                except Exception as exc:
+                    result = {"status": "unavailable", "reason": type(exc).__name__}
+            self._save(item, result)
+
+        try:
+            while queue or active:
+                while queue and len(active) < self._concurrency:
+                    if self._cooling("arxiv.org"):
+                        reason = "identity_rate_limited"
+                    elif time.monotonic() >= stop:
+                        reason = "identity_time_limit"
+                    elif self.requests + self._reserved >= cap:
+                        reason = "identity_request_limit"
+                    else:
+                        self._reserved += 1
+                        active.add(asyncio.create_task(one(queue.popleft())))
+                        continue
+                    while queue:
+                        self._save(queue.popleft(), {"status": "not_executed", "reason": reason})
+                if active:
+                    done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()  # Never swallow a checkpoint failure.
+                    active.difference_update(done)
+        finally:
+            for task in active:
+                task.cancel()
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
+            self._reserved = 0
 
     async def _visit(self, client, item, arxiv_id, cap):
         supplied = str(item.raw.get("arxiv_id") or "")
         version = supplied if re.fullmatch(re.escape(arxiv_id) + r"v\d+", supplied) else arxiv_id
         url = f"https://arxiv.org/html/{version}"
-        for _ in range(2):
-            if self.requests >= cap:
+        for hop in range(2):
+            if hop and self._cooling("arxiv.org"):
+                return {"status": "not_executed", "reason": "identity_rate_limited"}
+            if self.requests + self._reserved >= cap:
                 return {"status": "not_executed", "reason": "identity_request_limit"}
             self.requests += 1  # Charge every actual GET, including redirects.
             async with client.stream("GET", url) as response:
+                self._observe_limit(response)
                 if response.is_redirect:
                     next_url = urljoin(url, response.headers.get("location", ""))
                     target = urlsplit(next_url)
@@ -492,11 +551,14 @@ class PaperAuthorGate:
 
     async def _confirm_team(self, client, project, url, arxiv_id, cap):
         team, login, repo, org = project
-        if self.requests >= cap:
+        if self._cooling("raw.githubusercontent.com"):
+            return {"status": "not_executed", "reason": "team_readme_rate_limited"}
+        if self.requests + self._reserved >= cap:
             return {"status": "not_executed", "reason": "identity_request_limit"}
         self.requests += 1
         endpoint = f"https://raw.githubusercontent.com/{login}/{repo}/main/README.md"
         async with client.stream("GET", endpoint) as response:
+            self._observe_limit(response)
             if response.status_code != 200:
                 return {"status": "unavailable", "reason": f"team_readme_http_{response.status_code}"}
             data = bytearray()

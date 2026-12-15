@@ -128,7 +128,8 @@ class PublicationRetryTests(unittest.IsolatedAsyncioTestCase):
 
 class CollectiveTests(unittest.IsolatedAsyncioTestCase):
     async def check_team(self, *, owner="Tencent-Hunyuan", target="2610.36729", cap=2, allow=True,
-                         team="Tencent Hy Visual Generation Team", title="Hy-Nomas: Interactive World Generation"):
+                         team="Tencent Hy Visual Generation Team", title="Hy-Nomas: Interactive World Generation",
+                         readme_status=200):
         paper = origin()
         paper.title = "Hy-Nomas: Interactive World Generation"
         paper.url = "https://arxiv.org/abs/2610.36729"
@@ -140,7 +141,7 @@ class CollectiveTests(unittest.IsolatedAsyncioTestCase):
                     f'<span class="ltx_personname">{team}</span></span><div class="ltx_abstract">'
                     + "x" * 9000 + f'</div><a href="https://github.com/{owner}/Hy-Nomas">Code</a>')
             self.assertEqual(str(request.url), "https://raw.githubusercontent.com/Tencent-Hunyuan/Hy-Nomas/main/README.md")
-            return httpx.Response(200, text=f'<a href="https://arxiv.org/abs/{target}"><b>Technical Report</b></a>')
+            return httpx.Response(readme_status, text=f'<a href="https://arxiv.org/abs/{target}"><b>Technical Report</b></a>')
         gate = PaperAuthorGate(request_limit=cap, transport=httpx.MockTransport(respond),
                                allow_team_repository=allow)
         await gate.check([paper], time.monotonic() + 4)
@@ -153,6 +154,17 @@ class CollectiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("author", gate.result(paper))
         self.assertNotIn("author_affiliations", paper.raw)
         self.assertEqual(gate.requests, 2)
+
+    async def test_repository_cooldown_does_not_stop_arxiv_or_rebuy_its_header(self):
+        from tests.test_paper_author_gate import page
+        gate, paper = await self.check_team(readme_status=429, cap=3)
+        self.assertEqual(gate.result(paper)["reason"], "team_readme_http_429")
+        peer = origin(2)
+        gate.transport = httpx.MockTransport(lambda request: httpx.Response(200, text=page(peer)))
+        await gate.check([paper, peer], time.monotonic()+5)
+        self.assertFalse(gate.admits(paper))
+        self.assertTrue(gate.admits(peer))
+        self.assertEqual(gate.requests, 3)
 
     async def test_hy_nomas_requires_reciprocal_exact_work_and_shared_request_cap(self):
         for changes in ({"owner": "Tencent-Hunyuan-copy"}, {"team": "Another Team"},

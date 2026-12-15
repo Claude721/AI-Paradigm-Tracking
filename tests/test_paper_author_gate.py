@@ -1,4 +1,5 @@
 """Check the real author adapter and prove screening never sends pending papers."""
+import asyncio
 import copy
 import tempfile
 import time
@@ -47,6 +48,83 @@ def graph_peer(item):
 
 
 class PaperAuthorGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_limit_keeps_dispatched_peers_and_stops_the_tail(self):
+        limited, healthy, waiting = origin(1), origin(2), origin(3)
+        for order in ([limited, healthy, waiting], [healthy, limited, waiting]):
+            for deferred in (False, True):
+                with self.subTest(first=order[0].url, deferred=deferred):
+                    seen = []
+                    async def handler(request):
+                        seen.append(request.url.path)
+                        if deferred:
+                            await asyncio.sleep(0)  # A real I/O suspension vs inline MockTransport.
+                        if request.url.path.endswith("00001"):
+                            return httpx.Response(429)
+                        return httpx.Response(200, text=page(healthy))
+
+                    gate = PaperAuthorGate(concurrency=2, transport=httpx.MockTransport(handler))
+                    await gate.check(order, time.monotonic()+5, identity_plan=list)
+                    self.assertCountEqual(seen, ["/html/2610.00001", "/html/2610.00002"])
+                    self.assertEqual(gate.result(limited), {"status": "unavailable", "reason": "http_429"})
+                    self.assertTrue(gate.admits(healthy))
+                    self.assertEqual(gate.result(waiting), {
+                        "status": "not_executed", "reason": "identity_rate_limited"})
+
+    async def test_cooldown_honors_provider_delay_and_keeps_local_proofs(self):
+        limited, waiting, graph = origin(1), origin(2), graph_peer(origin(3))
+        def handler(request):
+            if gate.requests == 1:
+                return httpx.Response(429, headers={"Retry-After": "125"})
+            return httpx.Response(200, text=page(limited if request.url.path.endswith("00001") else waiting))
+        gate = PaperAuthorGate(concurrency=1, transport=httpx.MockTransport(handler))
+        with patch("paradigms.paper_author_gate.time") as clock:
+            clock.monotonic.return_value = 100
+            await gate.check([limited], 300, identity_plan=list)
+            clock.monotonic.return_value = 224
+            await gate.check([waiting, graph, limited], 300)
+            self.assertTrue(gate.admits(graph))
+            self.assertFalse(gate.admits(waiting))
+            self.assertEqual(gate.requests, 1)
+            clock.monotonic.return_value = 226
+            await gate.check([limited, waiting], 300)
+            self.assertEqual(gate.requests, 3)
+            self.assertTrue(all(gate.admits(i) for i in [limited, waiting, graph]))
+
+    async def test_redirect_never_spends_an_already_assigned_peer_slot(self):
+        redirect, healthy = origin(1), origin(2)
+        def handler(request):
+            if request.url.path.endswith("00001"):
+                return httpx.Response(302, headers={"location": str(request.url)+"v2"})
+            return httpx.Response(200, text=page(healthy))
+        gate = PaperAuthorGate(concurrency=2, request_limit=2, transport=httpx.MockTransport(handler))
+        await gate.check([redirect, healthy], time.monotonic()+5)
+        self.assertEqual(gate.requests, 2)
+        self.assertEqual(gate.result(redirect)["reason"], "identity_request_limit")
+        self.assertTrue(gate.admits(healthy))
+
+    async def test_cancelled_dispatch_drains_tasks_and_releases_slots(self):
+        started, closed = asyncio.Event(), asyncio.Event()
+        first, peer = origin(1), origin(2)
+        async def handler(request):
+            if request.url.path.endswith("00001"):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+            return httpx.Response(200, text=page(peer))
+        gate = PaperAuthorGate(concurrency=1, request_limit=2, transport=httpx.MockTransport(handler))
+        task = asyncio.create_task(gate.check([first, peer], time.monotonic()+5))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(closed.is_set())
+        self.assertEqual(gate.requests, 1)
+        await gate.check([peer], time.monotonic()+5)
+        self.assertTrue(gate.admits(peer))
+        self.assertEqual(gate.requests, 2)
+
     async def test_partial_team_receipt_uses_only_current_author_and_institution(self):
         for affiliation in ("Affiliation: NVIDIA Corporation", "School of Computing, Cornell University", "MIT", "清华大学"):
             with self.subTest(affiliation=affiliation):
