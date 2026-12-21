@@ -613,10 +613,20 @@ class ArxivSource(BaseSource):
                 id_text = entry.findtext("atom:id", "", ARXIV_NS)
                 link = id_text
 
-            authors = [
-                a.findtext("atom:name", "", ARXIV_NS)
-                for a in entry.findall("atom:author", ARXIV_NS)
-            ]
+            byline = entry.findall("atom:author", ARXIV_NS)
+            authors = [a.findtext("atom:name", "", ARXIV_NS) for a in byline]
+            # Only a child of this author node is a per-person declaration.
+            # The Atom id and the chosen article link must identify one version.
+            entry_id = entry.findtext("atom:id", "", ARXIV_NS).strip()
+            locator = re.fullmatch(r"https?://arxiv\.org/abs/(\d{4}\.\d{4,5}v\d+)", entry_id)
+            bindings = []
+            if locator and re.fullmatch(r"https?://arxiv\.org/abs/" + re.escape(locator[1]), link):
+                for index, author in enumerate(byline):
+                    fields = [node.text.strip() for node in author.findall("arxiv:affiliation", ARXIV_NS)
+                              if node.text and node.text.strip() and len(node.text) <= 180
+                              and not re.search(r"@|https?://", node.text, re.I)]
+                    if fields:
+                        bindings.append([index, authors[index], fields[:4]])
             first_author = authors[0] if authors else ""
 
             categories = [
@@ -680,6 +690,8 @@ class ArxivSource(BaseSource):
                     created_at=published_str,
                     extra={
                         "arxiv_id": link.rstrip("/").split("/")[-1],
+                        **({"atom_byline": {"version": locator[1], "title": title, "bindings": bindings}}
+                           if bindings else {}),
                         "all_authors": authors,
                         "updated_at": updated_str,
                         "type": "paper",

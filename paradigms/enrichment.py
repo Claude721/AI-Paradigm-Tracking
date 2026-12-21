@@ -55,6 +55,11 @@ class EvidenceEnricher:
             self.work_evidence = WorkEvidenceCache()
         await self.work_evidence.attach(candidate, self.community,
             pages=self.secondary_pages, deadline=deadline)
+        if stories := getattr(self, "paper_stories", None):
+            # A resumed deep run may not have executed selection in this process.
+            await stories.collect([candidate], deadline)
+            stories.attach(candidate)
+            certify_diffusion(candidate)
         return []  # Results/receipts are already attached, including partials.
 
     async def run(
@@ -79,11 +84,18 @@ class EvidenceEnricher:
         self, evidence: list[TechnicalEvidence]
     ) -> dict[str, int]:
         """在初筛前只补水高势能原点，避免摘要信息不足误杀关键节点。"""
+        from .publication import report_preview
+        from .research_focus import receipt_current
         targets = [
             item
             for item in evidence
             if nonnegative_number(item.raw.get("origin_priority", 0)) >= 2
             or item.raw.get("explicit_seed")
+            or report_preview(item)
+            or (item.evidence_type == EvidenceType.PRIMARY_PAPER and receipt_current(item)
+                and item.raw["research_focus"].get("decision") == "research"
+                and any(b.get("kind") in {"work_bound_news", "external_action", "multiple_public_posts"}
+                        for b in item.raw["research_focus"].get("basis", []) if isinstance(b, dict)))
         ]
         semaphore = asyncio.Semaphore(self.concurrency)
 
@@ -173,6 +185,12 @@ class EvidenceEnricher:
                             and not item.raw.get("indexed_discovery_only")):
                         # Reading an old index lead is genuinely new research
                         # material even when search counters have not changed.
+                        changed = True
+                        continue
+                    if (prior.raw.get("indexed_discovery_only")
+                            and verified_diffusion(candidate, item)):
+                        # A confirmed post replaces a locator, even without
+                        # counters. This is new coverage, not metric growth.
                         changed = True
                         continue
                     if item.raw.get("indexed_discovery_only") and not is_verified_substantive_discussion(prior, route_key=candidate.key):

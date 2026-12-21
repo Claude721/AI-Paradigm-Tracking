@@ -40,6 +40,7 @@ class _LandingMetadata(HTMLParser):
     def __init__(self):
         super().__init__()
         self.meta = {}
+        self.citations = {}
         self.parts = []
         self.hidden = 0
 
@@ -50,6 +51,10 @@ class _LandingMetadata(HTMLParser):
             attrs = dict(attrs)
             key = (attrs.get("name") or attrs.get("property") or "").casefold()
             self.meta.setdefault(key, attrs.get("content") or "")
+            if key in {"citation_title", "citation_author", "citation_arxiv_id", "citation_abstract"}:
+                value = " ".join((attrs.get("content") or "").split())
+                if value:
+                    self.citations.setdefault(key, []).append(value)
 
     def handle_endtag(self, tag):
         if tag in {"script", "style"}:
@@ -58,6 +63,34 @@ class _LandingMetadata(HTMLParser):
     def handle_data(self, data):
         if not self.hidden:
             self.parts.append(data)
+
+
+def arxiv_author_name(value):
+    """arXiv citation_author uses family, given. Never reorder generic bylines."""
+    if value.count(",") == 1 and not value.startswith(("http://", "https://")):
+        family, given = (part.strip() for part in value.split(","))
+        if family and given:
+            return f"{given} {family}"
+    return value
+
+
+def arxiv_citation(body, identifier):
+    """Only take paper fields from one unambiguous same-work landing page."""
+    parser = _LandingMetadata()
+    parser.feed(body)
+    fields = parser.citations
+    if not fields.get("citation_arxiv_id"):
+        return {}
+    for key in ("citation_title", "citation_abstract", "citation_arxiv_id"):
+        if len(set(fields.get(key, []))) > 1:
+            raise ValueError("Conflicting paper metadata")
+    found = fields["citation_arxiv_id"][0]
+    if found not in {identifier, re.sub(r"v\d+$", "", identifier)}:
+        raise ValueError("Different paper or edition")
+    return {"title": parser.meta.get("citation_title", ""),
+            "summary": parser.meta.get("citation_abstract", ""),
+            "authors": [arxiv_author_name(a) for a in fields.get("citation_author", [])
+                        if not re.search(r"@|https?://", a)]}
 
 
 def arxiv_publication_dates(body):

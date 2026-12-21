@@ -34,9 +34,12 @@ from .models import (
 from .evidence_validation import certify_synthesis_discussion
 from .async_utils import gather_scoped
 from .search_receipts import blocking_searches, search_receipt_summary
-from .publication import nonresearch_page_reason
+from .publication import nonresearch_page_reason, report_preview
 from .authorship import candidate_authorship
 from .report_paper_history import prior_paper_indices
+from .mechanism_links import mechanism_axes
+from .mechanism_evolution import comparison_receipt, publication_day
+from .mechanism_history import prompt_questions
 from .rubric import (
     evaluate_rubric,
     legacy_dimension_scores,
@@ -56,6 +59,48 @@ def _origin_page_issue(evidence):
             or nonresearch_page_reason(str(evidence.raw.get("canonical_source_url", ""))))
 
 
+def _reading_material(summary, body, *, limit, label, origin=None):
+    """Keep the end of a distributed excerpt when the abstract takes space."""
+    from .research_focus import eligibility_excerpt
+    if not body:
+        return eligibility_excerpt(origin, limit=limit) if origin else summary[:limit]
+    from sources.arxiv_document_source import _distributed_text_excerpt
+    marker = "\n\n[" + label[:100] + "]\n"
+    if len(summary) + len(marker) + len(body) <= limit:
+        return summary + marker + body
+    width = min(3000, limit // 2)
+    intro = (eligibility_excerpt(origin, limit=width) if origin else summary[:width]) + marker
+    return intro + _distributed_text_excerpt(body, limit=limit - len(intro))
+
+
+def _mechanism_material(evidence, seed):
+    """Reuse the 3k summary allowance for verbatim, seed-local evidence."""
+    body = str(evidence.raw.get("document_excerpt") or "").strip()
+    if not body:
+        return evidence.summary[:3000]
+    intro = evidence.summary[:1550] + "\n\n[同一报告正文节选]\n"
+    room = 3000 - len(intro)
+    if len(body) <= room:
+        return intro + body
+    keywords = seed.get("keywords")
+    terms = [word.strip() for word in keywords[:8]
+             if isinstance(word, str) and 3 <= len(word.strip()) <= 90] if isinstance(keywords, list) else []
+    # Prefer a paragraph with several anchors over the first mention in
+    # the abstract. Never present a model-written locator as a quotation.
+    windows = [body[start:start + room] for start in range(0, len(body)-room, room//2)]
+    windows.append(body[-room:])
+    patterns = [re.compile(r"(?<![A-Za-z0-9])" + re.escape(t) + r"(?![A-Za-z0-9])", re.I)
+                for t in dict.fromkeys(terms)]
+    def score(window):
+        counts = [len(p.findall(window)) for p in patterns]
+        return sum(bool(n) for n in counts), sum(min(n, 4) for n in counts)
+    if patterns:
+        best = max(windows, key=score)
+        if score(best)[0]:
+            return intro + best
+    return intro + body[:room//2-10] + "\n[…]\n" + body[-room//2:]
+
+
 def _stage_cache_signature(role, model, prompt, identity):
     resolved = resolve_model(role)
     value = {"version": 2, "role": role, "model": model or resolved.model,
@@ -63,6 +108,47 @@ def _stage_cache_signature(role, model, prompt, identity):
              "request_policy": request_policy(resolved, model=model),
              "prompt": prompt, "identity": identity}
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+# Each decision may carry two verbatim comparison quotes. Respect the same
+# response allowance for a full batch as for one short batch.
+ELIGIBILITY_BATCH_CAP = 4000 // 450
+
+
+def _visible_decision_prefix(response):
+    """Only complete array elements in a visibly truncated eligibility envelope."""
+    if getattr(response.choices[0], "finish_reason", None) != "length":
+        return []
+    text = (recovery_fragment(response) or "").strip()
+    start = re.match(r'^\{\s*"decisions"\s*:\s*\[\s*', text)
+    if not start:
+        return []
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate field")
+        return result
+    def invalid(_):
+        raise ValueError("invalid number")
+    decoder = json.JSONDecoder(object_pairs_hook=unique, parse_constant=invalid)
+    offset, rows = start.end(), []
+    while offset < len(text):
+        if text[offset] != "{":
+            return []
+        try:
+            row, end = decoder.raw_decode(text, offset)
+        except json.JSONDecodeError:
+            return rows
+        except ValueError:
+            return []
+        tail = text[end:].lstrip()
+        if tail in ("", "]"):
+            return [*rows, row]
+        if not tail.startswith(","):
+            return []
+        rows.append(row)
+        offset = len(text) - len(tail[1:].lstrip())
+    return rows
 
 
 class ParadigmAnalyzer:
@@ -96,6 +182,51 @@ class ParadigmAnalyzer:
         if self.client is None:
             self.client, self.model = build_client("sub")
         return self.client, self.model
+
+    def direction_policy(self):
+        from .direction_review import STAGE, review_instructions
+        return _stage_cache_signature("sub", self.model, review_instructions(), STAGE)
+
+    async def review_direction(self, papers, checks):
+        from .direction_review import interpret, review_instructions
+        from .evidence_association import distinct_origins
+        from .research_focus import receipt_current
+        if (len(papers) != 2 or len(distinct_origins(papers)) != 2
+                or any(item.evidence_type != EvidenceType.PRIMARY_PAPER
+                       or item.raw.get("origin_kind") == "technical_report"
+                       or _origin_page_issue(item) or not item.source_revision
+                       or (self.paper_author_gate and not self.paper_author_gate.admits(item))
+                       for item in papers)):
+            raise ValueError("原文或署名凭据未闭合")
+        if config.PARADIGM_RESEARCH_FOCUS_ENABLED and not any(
+                receipt_current(p) and p.raw["research_focus"]["decision"] == "research" for p in papers):
+            raise ValueError("方向缺少本轮取材依据")
+        visible = [dict(index=i, summary=item.summary[:3200],
+                        document_excerpt=re.sub(r"\s+", " ", str(item.raw.get("document_excerpt") or "")).strip()[:1800])
+                   for i, item in enumerate(papers)]
+        if any(not row["summary"].strip() and not row["document_excerpt"] for row in visible):
+            raise ValueError("缺少可读材料")
+        prompt = (review_instructions() + "\n需核实的技术题号 " + _compact_json(checks)
+                  + "\n一手材料\n" + _compact_json(visible))
+        client, model = self._get_client()
+        audit = dict(stage="direction_review", role="sub", subject="跨论文方向复核", model=model)
+        fragment = None
+        for attempt in range(2):
+            response = None
+            try:
+                note = "\n请修复 JSON、逐篇引文和全部适用 Rubric 答案。" if attempt else ""
+                response = await run_audit.chat_completion(client, **audit, archive_context={"origins": papers},
+                    messages=repair_messages(prompt + note, fragment), temperature=0.1, max_tokens=5000,
+                    response_format={"type": "json_object"})
+                result = interpret(self, papers, visible, parse_json_completion(response))
+            except Exception as exc:
+                run_audit.record_llm(**audit, response=response, error=exc)
+                if attempt or response is None or isinstance(exc, (SampleBudgetError, sqlite3.DatabaseError, OSError)):
+                    raise
+                fragment = recovery_fragment(response)
+            else:
+                run_audit.record_llm(**audit, response=response)
+                return result
 
     async def run(self, evidence: list[TechnicalEvidence]) -> list[ParadigmExtraction]:
         # Preserve the legacy input-order contract for direct callers. The
@@ -191,6 +322,11 @@ class ParadigmAnalyzer:
         evidence: list[TechnicalEvidence],
     ) -> dict[str, tuple[str, str]]:
         """Reuse per-origin receipts even if later full reviews time out."""
+        if len(evidence) > ELIGIBILITY_BATCH_CAP:
+            combined = {}
+            for pos in range(0, len(evidence), ELIGIBILITY_BATCH_CAP):
+                combined.update(await self._screen_origin_batch(evidence[pos:pos + ELIGIBILITY_BATCH_CAP]))
+            return combined
         decisions, eligible = {}, []
         for item in evidence:
             if self.paper_author_gate and not self.paper_author_gate.admits(item):
@@ -214,12 +350,7 @@ class ParadigmAnalyzer:
         for item in evidence:
             if (item.fingerprint, item.source_revision) in self._eligibility_prefetch_failures:
                 continue
-            prompt = self.skill_loader.render("origin_eligibility", origin_records=json.dumps([{
-                "fingerprint": item.fingerprint, "source": item.source[:80],
-                "title": item.title[:300], "summary": item.summary[:2400],
-                "origin_kind": str(item.raw.get("origin_kind", "research_paper")),
-                "frontier_domains": item.raw.get("frontier_domains", []),
-            }], ensure_ascii=False))
+            prompt = self.eligibility_prompt([item])
             signature = _stage_cache_signature("sub", self.model, prompt, item.source_revision)
             signatures[item.fingerprint] = signature
             result = cache.cache_get("origin_eligibility", signature)
@@ -256,8 +387,24 @@ class ParadigmAnalyzer:
         )
         return decisions
 
+    def eligibility_prompt(self, evidence):
+        """The shared SUB boundary for the request, cache and offline replay."""
+        from .research_focus import eligibility_excerpt
+        from sources.repository_trial_source import checked
+        records = [{
+            "fingerprint": item.fingerprint, "source": item.source[:80],
+            "title": item.title[:300], "summary": eligibility_excerpt(item),
+            "origin_kind": str(item.raw.get("origin_kind", "research_paper")),
+            "frontier_domains": item.raw.get("frontier_domains", []),
+        } for item in evidence]
+        for item, record in zip(evidence, records, strict=True):
+            if comparison := checked(item).get("basis"):
+                # Keep the summary quote contract and the ordinary prompt cache intact.
+                record["repository_trial"] = comparison
+        return self.skill_loader.render("origin_eligibility", origin_records=json.dumps(records, ensure_ascii=False))
+
     async def _screen_uncached_origin_batch(
-        self, evidence: list[TechnicalEvidence],
+        self, evidence: list[TechnicalEvidence], *, repair_draft=None,
     ) -> dict[str, tuple[str, str]]:
         """Conservatively identify records that clearly need no full Rubric.
 
@@ -268,27 +415,11 @@ class ParadigmAnalyzer:
 
         if not evidence:
             return {}
-        records = [
-            {
-                "fingerprint": item.fingerprint,
-                "source": item.source[:80],
-                "title": item.title[:300],
-                "summary": item.summary[:2400],
-                "origin_kind": str(
-                    item.raw.get("origin_kind", "research_paper")
-                ),
-                "frontier_domains": item.raw.get("frontier_domains", []),
-            }
-            for item in evidence
-        ]
-        prompt = self.skill_loader.render(
-            "origin_eligibility",
-            origin_records=json.dumps(records, ensure_ascii=False),
-        )
+        prompt = self.eligibility_prompt(evidence)
         allowed = {item.fingerprint for item in evidence}
         last_error: Exception | None = None
-        fragment = None
-        for attempt in range(2):
+        fragment = repair_draft
+        for attempt in range(int(repair_draft is not None), 2):
             response = None
             try:
                 client, model = self._get_client()
@@ -305,8 +436,14 @@ class ParadigmAnalyzer:
                     max_tokens=max(1200, min(4000, 450 * len(evidence))),
                     response_format={"type": "json_object"},
                 )
-                payload = parse_json_completion(response)
-                rows = payload.get("decisions")
+                partial = False
+                try:
+                    rows = parse_json_completion(response).get("decisions")
+                except ValueError:
+                    rows = _visible_decision_prefix(response)
+                    if not rows:
+                        raise
+                    partial = True
                 if not isinstance(rows, list):
                     raise ValueError("缺少 decisions 数组")
                 decisions: dict[str, tuple[str, str]] = {}
@@ -324,7 +461,10 @@ class ParadigmAnalyzer:
                         continue
                     seen.add(fingerprint)
                     verdict = str(row.get("decision", "")).strip()
-                    reason = str(row.get("reason", "")).strip()
+                    reason = row.get("reason", "")
+                    if not isinstance(reason, str):
+                        continue
+                    reason = reason.strip()
                     if verdict not in {"full_review", "screen_out"}:
                         continue
                     if verdict == "screen_out" and not reason:
@@ -364,7 +504,15 @@ class ParadigmAnalyzer:
                     response=response,
                 )
                 review_archive.eligibility(evidence, decisions)
+                if partial and missing and attempt == 0:
+                    # One retry total; the repaired prompt has no authority
+                    # to overwrite an already accepted sibling.
+                    pending = [item for item in evidence if item.fingerprint in missing]
+                    decisions.update(await self._screen_uncached_origin_batch(
+                        pending, repair_draft=recovery_fragment(response)))
                 return decisions
+            except (SampleBudgetError, sqlite3.DatabaseError):
+                raise
             except Exception as exc:
                 last_error = exc
                 fragment = recovery_fragment(response)
@@ -434,23 +582,13 @@ class ParadigmAnalyzer:
                                 f"{evidence.fingerprint} {document_url}：已取到正式报告正文")
             return await self._extract_technical_report(evidence)
 
-        screening_material = evidence.summary
-        document_excerpt = str(evidence.raw.get("document_excerpt", ""))
-        if document_excerpt:
-            screening_material = (
-                f"{screening_material}\n\n[官方 HTML 正文节选]\n{document_excerpt}"
-            )
+        screening_material = _reading_material(evidence.summary, str(evidence.raw.get("document_excerpt") or ""),
+                                               limit=10_000, label="一手材料正文节选", origin=evidence)
         prompt = self.skill_loader.render(
             "paradigm_extraction",
             source=evidence.source,
             title=evidence.title,
-            abstract=screening_material[
-                : (
-                    50_000
-                    if evidence.raw.get("origin_kind") == "technical_report"
-                    else 10_000
-                )
-            ],
+            abstract=screening_material,
             authors=_author_prompt_summary(evidence.authors),
             organization=evidence.organization,
             identifiers=evidence.identifiers,
@@ -562,16 +700,10 @@ class ParadigmAnalyzer:
         evidence.raw.pop("technical_report_partial_failure", None)
         evidence.raw.pop("technical_report_slice_pending", None)
         evidence.raw.pop("technical_report_last_run_failure", None)
-        document_excerpt = str(evidence.raw.get("document_excerpt", ""))
-        report_material = evidence.summary
-        if document_excerpt:
-            source_kind = str(
-                evidence.raw.get("document_source_kind") or "official_document"
-            )
-            report_material = (
-                f"{report_material}\n\n[官方报告正文节选：{source_kind}]\n"
-                f"{document_excerpt}"
-            )
+        document_excerpt = str(evidence.raw.get("document_excerpt") or "").strip()
+        source_kind = str(evidence.raw.get("document_source_kind") or "official_document")
+        report_material = _reading_material(evidence.summary, document_excerpt, limit=50_000,
+                                            label=f"官方报告正文节选：{source_kind}", origin=evidence)
         checkpoint_version = "technical-report-checkpoint-v1"
         cached_version = str(
             evidence.raw.get("technical_report_checkpoint_version", "")
@@ -593,6 +725,9 @@ class ParadigmAnalyzer:
                 "checkpoint_reused",
                 f"{evidence.title[:80]}：复用 {len(mechanisms)} 个机制种子",
             )
+        elif (self.paper_author_gate and report_preview(evidence) and evidence.identifiers.get("arxiv")
+              and not document_excerpt):
+            return [self._failed_extraction(evidence, "正式报告正文未取得，不能仅按摘要判断无独立机制；待重试")]
         else:
             index_prompt = self.skill_loader.render(
                 "technical_report_index",
@@ -882,7 +1017,7 @@ class ParadigmAnalyzer:
         prompt = self.skill_loader.render(
             "technical_report_mechanism",
             report_title=evidence.title,
-            report_summary=evidence.summary[:3000],
+            report_summary=_mechanism_material(evidence, prompt_seed),
             organization=evidence.organization,
             mechanism_seed=json.dumps(prompt_seed, ensure_ascii=False),
             # The assessor may correct the index's provisional type selection.
@@ -935,6 +1070,8 @@ class ParadigmAnalyzer:
                     "problem_shift",
                     "design_philosophy",
                     "mechanism",
+                    "mechanism_axes",
+                    "functional_axes",
                     "technical_explanation",
                     "application_value",
                     "why_now",
@@ -1023,6 +1160,8 @@ class ParadigmAnalyzer:
             problem_shift=str(payload.get("problem_shift", "")).strip(),
             design_philosophy=str(payload.get("design_philosophy", "")).strip(),
             mechanism=str(payload.get("mechanism", "")).strip(),
+            mechanism_axes=mechanism_axes(payload.get("mechanism_axes")),
+            functional_axes=mechanism_axes(payload.get("functional_axes")),
             technical_explanation=str(
                 payload.get("technical_explanation", "")
             ).strip(),
@@ -1462,6 +1601,16 @@ class ParadigmSynthesizer:
         def render_prompt(rubric):
             prompt = self.skill_loader.render("paradigm_synthesis", **prompt_fields,
                                              rubric_definition=rubric)
+            prompt += prompt_questions(candidate, association_contract["mechanism_support_evidence_indices"])
+            if len(association_contract["mechanism_support_evidence_indices"]) >= 2:
+                prompt += (
+                    "\n仅当两份不同工作确实支持同一机制时，可附 mechanism_comparison。"
+                    "优先比较当前工作与较早原点，各从已展开的 summary 或 document_excerpt 连续逐字摘录"
+                    "一段直接说明改变的原文（12–240字符），不可跨省略处拼接。"
+                    "格式为 {\"dimension\":\"signal\",\"passages\":[{\"index\":整数,\"quote\":\"原句\"},"
+                    "{\"index\":整数,\"quote\":\"原句\"}]}。dimension 只选 operation、signal、scope、"
+                    "tradeoff、counterexample 或 same_mechanism。无足够依据时省略。"
+                )
             if prior_indices:
                 prompt += (
                     "\n【正式报告补入已有论文路线】以下已展开 index 曾支持本路线的历史机制："
@@ -1563,6 +1712,7 @@ class ParadigmSynthesizer:
                         reviewed,
                         payload,
                         visible_evidence_indices=visible_evidence_indices,
+                        records=evidence_payload["records"],
                     )
                 except Exception as exc:
                     validation_error = str(exc)
@@ -1616,6 +1766,7 @@ class ParadigmSynthesizer:
         payload: dict[str, object],
         *,
         visible_evidence_indices: set[int],
+        records=(),
     ) -> None:
         previous_mechanism = candidate.mechanism.strip()
         # direction_context is a collector-owned editorial side channel;
@@ -1725,6 +1876,9 @@ class ParadigmSynthesizer:
             "route_key": candidate.key, "mechanism_digest": mechanism_digest(candidate),
             "origins": {candidate.evidence[i].fingerprint: support_revision(candidate.evidence[i]) for i in support},
         }
+        comparison = comparison_receipt(candidate, payload.get("mechanism_comparison"), records, support)
+        if comparison:
+            candidate.mechanism_origin_support["comparison"] = comparison
 
         # The synthesis model may certify only a fully expanded, independently
         # sourced discussion as directly substantive for this mechanism.  The
@@ -1813,6 +1967,7 @@ def _bounded_synthesis_evidence(
     from sources.social_web_search_source import work_reference_reason
     from types import SimpleNamespace
     from .propagation import verified_diffusion
+    from .research_focus import eligibility_excerpt
     identity_context = SimpleNamespace(evidence=evidence)
 
     primary_types = {
@@ -1832,6 +1987,18 @@ def _bounded_synthesis_evidence(
     }
 
     retained_papers = prior_paper_indices(candidate) if candidate is not None else {}
+    # Keep one different primary work visible before a large volume of
+    # commentary. A second adapter for the current paper cannot fill this slot.
+    from .evidence_association import distinct_origins
+    current = [item for item in evidence if item.evidence_type in ORIGIN_EVIDENCE_TYPES
+               and not item.raw.get("historical")]
+    earlier = [item for item in evidence if item.evidence_type in ORIGIN_EVIDENCE_TYPES
+               and item.raw.get("historical")]
+    comparison_source = None
+    if current and earlier:
+        originals = distinct_origins([*current, *earlier])
+        comparison_source = max((item for item in originals if item.raw.get("historical")),
+                                key=lambda item: (publication_day(item), item.fingerprint), default=None)
 
     def priority(pair: tuple[int, TechnicalEvidence]) -> tuple[int, int, int]:
         original_index, item = pair
@@ -1841,13 +2008,19 @@ def _bounded_synthesis_evidence(
             0
             if evidence_type in primary_types and not historical
             else 0
-            if original_index in retained_papers
+            if original_index in retained_papers or item is comparison_source
             else 1
             if evidence_type in uptake_types and not historical
             else 2
             if evidence_type in primary_types
             else 3
         )
+        # An exact-title search mirror can otherwise take the last detailed
+        # slot before a verified article. Never renumber the evidence.
+        if item.raw.get("indexed_discovery_only"):
+            lane = 5
+        elif lane == 1 and not (candidate and verified_diffusion(candidate, item)):
+            lane = 2
         return lane, int(historical), original_index
 
     ordered = sorted(enumerate(evidence), key=priority)
@@ -1885,7 +2058,8 @@ def _bounded_synthesis_evidence(
             "url": item.url[:1000],
             "published_at": item.published_at,
             **({"verified_work_visibility": True} if candidate and verified_diffusion(candidate, item) else {}),
-            "summary": item.summary[: (6000 if item.source == "read-web-article" else 2400 if primary else 700)],
+            "summary": (eligibility_excerpt(item) if primary else
+                        item.summary[:6000 if item.source == "read-web-article" else 700]),
             "document_excerpt": (
                 _distributed_text_excerpt(str(item.raw.get("document_excerpt", "")), limit=16_000)
                 if primary
@@ -1937,6 +2111,8 @@ def _bounded_synthesis_evidence(
             "source": item.source[:80],
             "title": item.title[:180],
             "url": item.url[:500],
+            "published_at": item.published_at,
+            **({"verified_work_visibility": True} if candidate and verified_diffusion(candidate, item) else {}),
             "metrics": compact_metrics,
             "historical": bool(item.raw.get("historical")),
             "relationship_hint": str(item.raw.get("relationship", ""))[:80],

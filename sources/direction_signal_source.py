@@ -6,6 +6,7 @@ is optional. These records never enter TechnicalEvidence, Rubric or freshness.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import re
@@ -18,7 +19,7 @@ import httpx
 from paradigms.models import ORIGIN_EVIDENCE_TYPES, _evidence_datetime, _canonical_material_url
 from paradigms.evidence_association import countable_evidence, support_revision
 from paradigms.landscape import load_landscape
-from runtime_clock import research_now, observation_now, research_days
+from runtime_clock import research_now, observation_now, research_days, frozen_reference
 from sources.arxiv_source import ArxivSource, ARXIV_API, ARXIV_NS, _validated_atom_root
 from sources.document_limits import bounded_document_get
 from sources.feed_contract import feed_nodes, feed_text, feed_link
@@ -41,16 +42,44 @@ def _matches(text, terms):
                if term.isascii() else term in text for term in terms)
 
 
-def topic_origins(candidate, registry):
+def specific_topics(origin, registry):
+    """One vocabulary for the agenda, history and the resource evidence join."""
+    text = " ".join((origin.title, origin.summary, " ".join(origin.keywords)))
+    return [t for t in registry["specialized_topics"] if _matches(text, t["media_terms"])
+            and ("bindings" not in t or investigation_binding(origin) in t["bindings"])]
+
+
+def investigation_binding(origin):
+    from database.origin_state import source_signature
+    signature = source_signature(origin)
+    version = [origin.fingerprint, origin.source_revision or signature, signature, origin.raw.get("arxiv_id")]
+    return hashlib.sha256(json.dumps(version).encode()).hexdigest()
+
+
+def selection_registry(registry, investigations):
+    """Extend this invocation only. No discovered terms enter the reporting registry."""
+    if not investigations:
+        return registry
+    extra = [{"id": "sample_" + term.replace(" ", "_"), "label": term,
+              "query_phrases": [term], "media_terms": [term], "bindings": bindings}
+             for term, bindings in sorted(investigations.items())
+             if re.fullmatch(r"[a-z][a-z0-9]{1,31}(?: [a-z][a-z0-9]{1,31}){2,3}", term)]
+    return {**registry, "specialized_topics": [*registry["specialized_topics"], *extra]}
+
+
+def topic_origins(candidate, registry, *, specific_only=False):
     result = {}
     for origin in candidate.evidence:
         if origin.evidence_type not in ORIGIN_EVIDENCE_TYPES or not countable_evidence(candidate, origin):
             continue
         text = " ".join((origin.title, origin.summary, " ".join(origin.keywords)))
-        matched = [topic for topic in topics(registry) if _matches(text, topic["media_terms"])]
-        specific = [topic for topic in matched if topic in registry["specialized_topics"]]
-        for topic in specific or matched:
-            result.setdefault(topic["id"], {})[origin.fingerprint] = support_revision(origin)
+        matched = specific_topics(origin, registry)
+        if not matched and not specific_only:
+            matched = [topic for topic in topics(registry)
+                       if "bindings" not in topic and _matches(text, topic["media_terms"])]
+        for topic in matched:
+            revision = investigation_binding(origin) if "bindings" in topic else support_revision(origin)
+            result.setdefault(topic["id"], {})[origin.fingerprint] = revision
     return result
 
 
@@ -154,10 +183,21 @@ class DirectionSignalClient:
         self._media, self._jobs, self._cohorts, self._health = [], [], {}, {}
         self._feed_attempts = set()
         self._headlines = []
+        self._window = None
+
+    def _bind_window(self):
+        window = (frozen_reference() or research_now().date(), research_days())
+        if self._window is not None and self._window != window:
+            self._loaded = False
+            self._media, self._jobs, self._cohorts, self._health = [], [], {}, {}
+            self._feed_attempts.clear()
+            self._headlines.clear()
+        self._window = window
 
     async def work_headlines(self):
         """Reuse the same free feeds before history recall. Never fetch arbitrary post URLs."""
         async with self._lock:
+            self._bind_window()
             async with self.client_factory(timeout=8, follow_redirects=False) as client:
                 for source in self.registry["media_feeds"]:
                     if source["url"] in self._feed_attempts:
@@ -179,11 +219,23 @@ class DirectionSignalClient:
             raise ValueError("Unreviewed source redirect")
         return response
 
-    async def attach(self, candidates):
+    async def attach(self, candidates, *, investigations=None):
         if not candidates:
             return
+        registry = selection_registry(self.registry, investigations)
         now = research_now()
+        targets = []
+        for candidate in candidates:
+            try:
+                bindings = topic_origins(candidate, registry)
+            except (TypeError, ValueError, AttributeError, KeyError):
+                continue  # A broken origin cannot block other recipients.
+            if bindings:
+                targets.append((candidate, bindings))
+        if not targets:
+            return
         async with self._lock:
+            self._bind_window()
             try:
                 async with asyncio.timeout(self.registry["bounds"]["phase_seconds"]):
                     async with self.client_factory(timeout=8, follow_redirects=False,
@@ -210,12 +262,21 @@ class DirectionSignalClient:
                                     self._health[source["name"]] = "read_latest_slice_not_exhaustive"
                                 except Exception as exc:
                                     self._health[source["name"]] = "failed_" + type(exc).__name__
-                        wanted = {key for candidate in candidates for key in topic_origins(candidate, self.registry)}
-                        for topic in topics(self.registry):
+                        wanted = {key for _, bindings in targets for key in bindings}
+                        for topic in topics(registry):
                             if topic["id"] not in wanted or topic["id"] in self._cohorts:
+                                continue
+                            if "bindings" in topic and not any(
+                                    _matches(r["title"] + " " + r["summary"], topic["media_terms"])
+                                    for r in [*self._media, *self._jobs]):
+                                # A paper count alone cannot meet the cross-source requirement.
                                 continue
                             if len(self._cohorts) >= self.registry["bounds"]["arxiv_topics"]:
                                 break  # Provider bound, not a research Top-K.
+                            if self.arxiv.circuit_reason:
+                                self._cohorts[topic["id"]] = {
+                                    "status": "not_executed_circuit_" + self.arxiv.circuit_reason}
+                                continue
                             self._cohorts[topic["id"]] = {"status": "not_completed"}
                             try:
                                 days = self.registry["bounds"]["comparison_days"]
@@ -231,11 +292,14 @@ class DirectionSignalClient:
                 self._health["phase"] = "time_budget_interrupted"
             except Exception as exc:
                 self._health["phase"] = "failed_" + type(exc).__name__
-            for candidate in candidates:
-                bindings = topic_origins(candidate, self.registry)
+            shared = {}
+            for candidate, bindings in targets:
                 contexts = []
-                for topic in topics(self.registry):
+                for topic in topics(registry):
                     if topic["id"] not in bindings:
+                        continue
+                    if topic["id"] in shared:
+                        contexts.append({**shared[topic["id"]], "origins": bindings[topic["id"]]})
                         continue
                     media = [record for record in self._media if _matches(record["title"] + " " + record["summary"], topic["media_terms"])]
                     jobs = [record for record in self._jobs if _matches(record["title"] + " " + record["summary"], topic["media_terms"])]
@@ -246,9 +310,14 @@ class DirectionSignalClient:
                             {"matched_terms": [term for term in topic["media_terms"]
                              if _matches(record["title"] + " " + record.get("summary", ""), [term])]}
                             for record in records]
+                    missing = ("not_executed_no_resource_match" if "bindings" in topic and not (media or jobs)
+                               else "not_executed_provider_bound")
                     contexts.append({"topic_id": topic["id"], "topic": topic["label"], "origins": bindings[topic["id"]],
-                        "media": metadata(media), "jobs": metadata(jobs), "paper_activity": self._cohorts.get(topic["id"], {"status": "not_executed_provider_bound"})})
+                        "media": metadata(media), "jobs": metadata(jobs),
+                        "paper_activity": self._cohorts.get(topic["id"], {"status": missing})})
+                    shared[topic["id"]] = contexts[-1]
                 candidate.direction_context = {"version": self.registry["version"], "route_key": candidate.key,
+                    "window_days": research_days(),
                     "observed_at": observation_now().isoformat(), "research_reference_time": now.isoformat(),
                     "role": "direction_background_not_mechanism_uptake", "source_health": dict(self._health), "topics": contexts}
             from run_audit import run_audit
@@ -256,7 +325,7 @@ class DirectionSignalClient:
                 f"媒体/招聘入口 {len(self._health)} 项状态；题名队列 {len(self._cohorts)} 项；不影响技术准入")
 
 
-def context_for_report(candidate):
+def context_for_report(candidate, *, origin=None, investigations=None):
     """Only still-bound context can lend URLs or prose to this publication."""
     value = candidate.direction_context
     if not isinstance(value, dict) or value.get("route_key") != candidate.key:
@@ -266,20 +335,30 @@ def context_for_report(candidate):
     # can cite its dated snapshot. Writers must preserve that as-of date.
     if not reference or reference > research_now():
         return {}
+    if origin is not None:
+        clock = frozen_reference()
+        aligned = reference == clock if clock else reference.date() == research_now().date()
+        if not aligned or value.get("window_days") != research_days():
+            return {}  # A dated report snapshot is not a current selection signal.
     registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
+    if origin is not None:
+        registry = selection_registry(registry, investigations)
     if value.get("version") != registry["version"]:
         return {}
     known_topics = {topic["id"]: topic for topic in topics(registry)}
-    authorized = topic_origins(candidate, registry)
-    current = {origin.fingerprint: support_revision(origin) for origin in candidate.evidence
-               if origin.evidence_type in ORIGIN_EVIDENCE_TYPES and countable_evidence(candidate, origin)}
+    authorized = topic_origins(candidate, registry, specific_only=origin is not None)
     selected = []
     for item in value.get("topics", []) if isinstance(value.get("topics"), list) else []:
         if not isinstance(item, dict) or not isinstance(item.get("origins"), dict):
             continue
         if item.get("topic_id") not in authorized or item.get("topic_id") not in known_topics:
             continue
-        if not any(current.get(key) == revision for key, revision in item["origins"].items()):
+        bound = authorized[item["topic_id"]]
+        topic = known_topics[item["topic_id"]]
+        revision_for = investigation_binding if "bindings" in topic else support_revision
+        if not any(item["origins"].get(key) == revision and
+                   (origin is None or (key == origin.fingerprint and revision == revision_for(origin)))
+                   for key, revision in bound.items()):
             continue
         raw_activity = item.get("paper_activity") if isinstance(item.get("paper_activity"), dict) else {}
         activity = {key: raw_activity.get(key) for key in
@@ -289,12 +368,13 @@ def context_for_report(candidate):
         def records(kind):
             values = item.get(kind, [])
             return [record for record in values if isinstance(record, dict)
+                    and ("bindings" not in topic or record.get("matched_terms") == topic["media_terms"])
                     and _canonical_material_url(str(record.get("url") or ""))][:3] if isinstance(values, list) else []
-        selected.append({"topic": str(item.get("topic", "")), "topic_id": item["topic_id"],
+        selected.append({"topic": topic["label"], "topic_id": item["topic_id"],
                          "selection_scope": "specific_direction" if any(t["id"] == item["topic_id"] for t in registry["specialized_topics"]) else "broad_domain",
                          "media": records("media"), "jobs": records("jobs"),
                          "paper_activity": activity})
-    return {"role": "direction_background_not_mechanism_uptake", "topics": selected[:2],
+    return {"role": "direction_background_not_mechanism_uptake", "topics": selected[:2] if origin is None else selected,
             "as_of": reference.isoformat(),
             "overflow_topic_count": max(len(selected) - 2, 0),
             "source_health": value.get("source_health", {}), "observed_at": value.get("observed_at", ""),

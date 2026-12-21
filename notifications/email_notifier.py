@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -113,9 +114,18 @@ async def send_review_archive_email(path: Path, summary: dict) -> None:
 def _send_review_archive_sync(path: Path, summary: dict) -> None:
     from research_archive import ArchiveError, read_bundle
     data = path.read_bytes()
-    if len(data) > config.EMAIL_MAX_ATTACHMENT_BYTES:
-        raise ArchiveError("Review ZIP exceeds EMAIL_MAX_ATTACHMENT_BYTES; no reviewed material was truncated")
+    limit = config.EMAIL_MAX_ATTACHMENT_BYTES
+    count = (len(data) + limit - 1) // limit
+    if limit < 1024 or count > 999:
+        raise ArchiveError("Review ZIP cannot be split within EMAIL_MAX_ATTACHMENT_BYTES")
     read_bundle(data)
+    digest = hashlib.sha256(data).hexdigest()
+    for n in range(1, count + 1):
+        suffix = f".{digest}.part{n:03d}of{count:03d}" if count > 1 else ""
+        _send_review_part(path.name + suffix, data[(n - 1)*limit:n*limit], summary, n, count)
+
+
+def _send_review_part(filename, data, summary, number, count):
     message = EmailMessage()
     run_id = os.getenv("GITHUB_RUN_ID", "local")
     attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")
@@ -131,7 +141,13 @@ def _send_review_archive_sync(path: Path, summary: dict) -> None:
         "请下载到电脑，使用 scripts/review_archive.py merge 合并到本地档案；已有人工反馈不会被新附件覆盖。\n"
         "不保存密钥、不接入训练。此附件未上传为 GitHub 研究留存制品。"
     )
-    message.add_attachment(data, maintype="application", subtype="zip", filename=path.name)
+    if count > 1:
+        message.replace_header("Subject", str(message["Subject"]) + f" [{number}/{count}]")
+        message.set_content(message.get_content() +
+            f"\n这是第 {number} 卷，共 {count} 卷。请将所有分卷按原文件名保存在同一目录，"
+            "向 merge --input 传入任意一卷。程序将检查完整性，再合并。")
+    message.add_attachment(data, maintype="application",
+                           subtype="zip" if count == 1 else "octet-stream", filename=filename)
     _deliver_message(message, require_all_recipients=True)
 
 
@@ -248,19 +264,7 @@ def _send_sync(
             filename=attachment.name,
         )
 
-    if config.SMTP_USE_SSL:
-        with smtplib.SMTP_SSL(
-            config.SMTP_HOST, config.SMTP_PORT, timeout=30
-        ) as server:
-            server.login(config.SMTP_USERNAME, config.SMTP_PASSWORD)
-            server.send_message(message)
-        return
-
-    with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=30) as server:
-        if config.SMTP_USE_STARTTLS:
-            server.starttls()
-        server.login(config.SMTP_USERNAME, config.SMTP_PASSWORD)
-        server.send_message(message)
+    _deliver_message(message, require_all_recipients=True)
 
 
 def _send_failure_sync(context: dict) -> None:
@@ -550,7 +554,7 @@ def _deliver_message(message: EmailMessage, *, require_all_recipients: bool = Fa
             server.login(config.SMTP_USERNAME, config.SMTP_PASSWORD)
             refused = server.send_message(message)
             if require_all_recipients and (not isinstance(refused, dict) or refused):
-                raise RuntimeError("Not all configured data-email recipients were confirmed")
+                raise RuntimeError("Not all configured SMTP recipients were confirmed")
         return
 
     with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=30) as server:
@@ -559,7 +563,7 @@ def _deliver_message(message: EmailMessage, *, require_all_recipients: bool = Fa
         server.login(config.SMTP_USERNAME, config.SMTP_PASSWORD)
         refused = server.send_message(message)
         if require_all_recipients and (not isinstance(refused, dict) or refused):
-            raise RuntimeError("Not all configured data-email recipients were confirmed")
+            raise RuntimeError("Not all configured SMTP recipients were confirmed")
 
 
 def _audit_attachments(stats: dict) -> list[Path]:

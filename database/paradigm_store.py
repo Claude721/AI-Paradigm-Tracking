@@ -12,12 +12,14 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 
 import config
 from database import origin_state
 from paradigms.landscape import load_landscape
 from paradigms.models import (
+    EvidenceType,
     ORIGIN_EVIDENCE_TYPES,
     ParadigmCandidate,
     TechnicalEvidence,
@@ -26,9 +28,10 @@ from paradigms.models import (
     technical_evidence_from_dict,
 )
 from paradigms.researcher_identity import merge_researcher_profiles
+from paradigms.mechanism_links import active_hints, index_tokens, mechanism_match, split_key
 from paradigms.completion import ResearchNotCompleteError, require_completed_research
 from paradigms.report_paper_history import (
-    adds_weekly_event, carry_paper_support, mixed_report_route, paper_already_delivered,
+    adds_weekly_event, carry_paper_support, mixed_report_route,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,12 +74,12 @@ class EvidenceCheckpointResult:
 class RouteHistoryIndex:
     """Run-local matching view, updated only after an origin transaction commits.
 
-    Route similarity is exactly zero unless two route tokens overlap. Indexing
-    those tokens avoids comparing each extracted mechanism with every historical
-    route, while leaving the conservative similarity decision unchanged.
+    Include ordered mechanism phrases, comparison terms and work identity.
+    A posting is a retrieval hint, never a source association receipt.
     """
 
-    def __init__(self, historical: list[tuple[str, ParadigmCandidate]]):
+    def __init__(self, historical: list[tuple[str, ParadigmCandidate]], *, mechanism_history=None):
+        self.mechanism_history = mechanism_history
         self._routes: dict[str, ParadigmCandidate] = {}
         self._postings: dict[str, set[str]] = {}
         self._tokens: dict[str, set[str]] = {}
@@ -94,7 +97,7 @@ class RouteHistoryIndex:
 
     def relevant(self, candidate: ParadigmCandidate) -> list[tuple[str, ParadigmCandidate]]:
         counts: dict[str, int] = {}
-        for token in _candidate_route_tokens(candidate):
+        for token in _candidate_route_tokens(candidate) | index_tokens(candidate):
             for key in self._postings.get(token, ()):
                 counts[key] = counts.get(key, 0) + 1
         origin_matches = set().union(*(self._origins.get(identity, set())
@@ -119,7 +122,7 @@ class RouteHistoryIndex:
             self._tokens.pop(route_key, None)
             self._origin_tokens.pop(route_key, None)
             return
-        tokens = _candidate_route_tokens(candidate)
+        tokens = _candidate_route_tokens(candidate) | index_tokens(candidate)
         if route_key not in self._order:
             self._order[route_key] = len(self._order)
         self._routes[route_key] = candidate
@@ -410,6 +413,19 @@ class ParadigmStore:
                 (value, now),
             )
 
+    def completed_origin_revisions(self, origins):
+        """Preview only exact source-version hits before spending a selection slot."""
+        revisions = {}
+        keys = sorted({item.fingerprint for item in origins})
+        with self._connect() as conn:
+            for offset in range(0, len(keys), 400):
+                chunk = keys[offset:offset + 400]
+                marks = ",".join("?" for _ in chunk)
+                revisions.update(conn.execute(f"""SELECT e.fingerprint,o.source_signature
+                    FROM evidence_state e JOIN origin_research_state o USING(fingerprint)
+                    WHERE e.last_analyzed_at IS NOT NULL AND e.fingerprint IN ({marks})""", chunk))
+        return revisions
+
     def plan_origins(
         self, origins: list[TechnicalEvidence]
     ) -> tuple[list[TechnicalEvidence], dict[str, int]]:
@@ -621,22 +637,77 @@ class ParadigmStore:
             stale_revision_count=stale_count,
         )
 
+    def paper_history(self, before, registry):
+        from database.research_campaign import paper_history
+        with self._connect() as conn:
+            return paper_history(conn, before, registry)
+
+    def recent_queries(self, before, days):
+        from database.research_campaign import recent_queries
+        with self._connect() as conn:
+            return recent_queries(conn, before, days)
+
     def work_memory(self, before):
         """Only earlier snapshots; a title/name is never a person identifier."""
-        visited, authors = {}, {}
         with self._connect() as conn:
+            return self.read_work_memory(conn, before)
+
+    @staticmethod
+    def read_work_memory(conn, before):
+        """Shared with offline replay; do not backfill fabricated review rows."""
+        from paradigms.research_agenda import collaboration_keys, roster_hints, team_key, work_key, work_domains
+        from paradigms.paper_author_gate import openalex_authorship, presentation_proof, team_proofs
+        from sources.direction_signal_source import REGISTRY
+        registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
+        from paradigms.evidence_association import countable_evidence
+        visited, authors = {}, {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_reviews'").fetchone():
             rows = conn.execute("""SELECT fingerprint, revision, reviewed, author_id, work_id, domains,
-                outcome FROM work_reviews WHERE reviewed < ? ORDER BY reviewed""", (before.isoformat(),))
-            for fp, revision, reviewed, author, work, domains, outcome in rows:
+                outcome, receipt FROM work_reviews WHERE julianday(reviewed) < julianday(?)
+                ORDER BY julianday(reviewed)""", (before.isoformat(),))
+            for fp, revision, reviewed, author, work, domains, outcome, receipt in rows:
                 if outcome not in {"identity_wait", "opportunity_wait"}:
                     visited[(fp, revision)] = reviewed
-                if author and work:
+                review = json.loads(receipt)
+                keys = [author, *review.get("team_author_ids", []),
+                        *review.get("collaboration_keys", []), review.get("roster_hint"), *review.get("roster_hints", [])]
+                if work and any(keys):
                     for domain in json.loads(domains):
-                        authors.setdefault((author, domain), set()).add(work)
+                        for key in keys:
+                            if key:
+                                authors.setdefault((key, domain), set()).add(work)
+        # Pre-agenda archives: only trust a retained paper with a verifiable
+        # work/person binding. Never reuse the free-text biography or a name.
+        for (payload,) in conn.execute("SELECT payload_json FROM report_deliveries WHERE julianday(delivered_at) < julianday(?)",
+                                      (before.isoformat(),)):
+            try:
+                snapshot = candidate_from_dict(json.loads(payload))
+                for item in snapshot.evidence:
+                    if (item.evidence_type != EvidenceType.PRIMARY_PAPER
+                            or not countable_evidence(snapshot, item)):
+                        continue
+                    domains = work_domains(item, registry)
+                    proof = openalex_authorship(item) or presentation_proof(item)
+                    if not proof or not domains:
+                        continue
+                    members = list(team_proofs(item, proof))
+                    pairs = [key for p in members for key in collaboration_keys(item, p)]
+                    keys = [*(team_key(item, p) for p in members), *pairs]
+                    if pairs:
+                        keys.extend(h for p in members for h in roster_hints(item, p["author"]))
+                    for domain in domains:
+                        if isinstance(domain, str) and domain:
+                            for key in filter(None, keys):
+                                authors.setdefault((key, domain), set()).add(work_key(item))
+            except (TypeError, ValueError, KeyError, AttributeError):
+                logger.warning("历史交付元数据不完整，跳过该记录的团队回溯")
         return visited, authors
 
-    def revisit_origins(self, excluded, limit, *, reference_time=None, window_days=7):
+    def revisit_origins(self, excluded, limit, *, reference_time=None, window_days=7,
+                        work_hints=()):
         """Rotate unanalysed snapshots, without modifying first/last seen or publication dates."""
+        if limit <= 0:
+            return []
         with self._connect() as conn:
             base = """SELECT e.fingerprint,o.source_payload_json
                 FROM evidence_state e JOIN origin_research_state o ON e.fingerprint=o.fingerprint
@@ -648,17 +719,37 @@ class ParadigmStore:
             if reference_time and limit >= 3:
                 # Older states have no agenda yet. Re-evaluate recent metadata
                 # without pretending a stored article is a new publication.
-                from paradigms.research_agenda import Agenda
+                from paradigms.research_agenda import Agenda, work_key
+                # Exact work links can locate an older observation outside
+                # recent discovery. Share the existing priority allowance.
+                # The index cannot reopen a completed judgment or set an event.
+                if work_hints:
+                    args = sorted(set(work_hints))
+                    marks = ",".join("?" for _ in args)
+                    matching = conn.execute(base + f"""
+                        AND EXISTS (SELECT 1 FROM work_reviews w WHERE w.fingerprint=e.fingerprint
+                            AND w.revision=o.source_signature AND w.reviewed<? AND w.work_id IN ({marks}))
+                        ORDER BY r.seen ASC, e.fingerprint""", (reference_time.isoformat(), *args))
+                    for fp, raw in matching:
+                        if fp in excluded:
+                            continue
+                        item = technical_evidence_from_dict(json.loads(raw))
+                        if work_key(item) in work_hints:
+                            priority.append(item)
+                            if len(priority) >= (limit // 3 + 1) // 2:
+                                break
                 recent = conn.execute(base + """
                     AND e.first_seen_at BETWEEN ? AND ?
                     ORDER BY r.seen ASC, e.first_seen_at DESC, e.fingerprint""",
                     ((reference_time - timedelta(days=window_days*3)).isoformat(), reference_time.isoformat()))
-                items = [technical_evidence_from_dict(json.loads(raw)) for fp,raw in recent if fp not in excluded]
+                skip = set(excluded) | {i.fingerprint for i in priority}
+                items = [technical_evidence_from_dict(json.loads(raw)) for fp,raw in recent if fp not in skip]
                 agenda = Agenda(items, options=dict(reference_time=reference_time, ordinary_days=window_days,
                     days=window_days*3, include_recent_arxiv_revisions=True), store=self)
-                priority = [i for i in agenda.rank(items)
-                            if {"named_project", "tracked_direction", "primary_report"}.intersection(
-                                agenda.rows[i.fingerprint]["reasons"])][:limit//3]
+                priority += [i for i in agenda.rank(items)
+                            if {"named_project", "tracked_direction", "primary_report",
+                                "trial_lead", "prior_roster_lead"}.intersection(
+                                agenda.rows[i.fingerprint]["reasons"])][:limit//3-len(priority)]
             skip = set(excluded) | {i.fingerprint for i in priority}
             rows = conn.execute(base + """
                 ORDER BY r.seen IS NOT NULL, r.seen ASC, e.first_seen_at ASC, e.fingerprint
@@ -733,7 +824,7 @@ class ParadigmStore:
     def load_paper_author_receipts(self, fingerprints):
         """Read source-owned author metadata, rather than editing a saved route."""
         from paradigms.models import EvidenceType
-        from paradigms.paper_author_gate import OPENALEX_AUTHORSHIP, openalex_authorship
+        from paradigms.paper_author_gate import OPENALEX_AUTHORSHIP, openalex_authorship, graph_unobserved
         keys = list(dict.fromkeys(fingerprints))
         receipts = {}
         with self._connect() as conn:
@@ -743,7 +834,7 @@ class ParadigmStore:
                 for fingerprint, revision, payload in rows:
                     origin = technical_evidence_from_dict(json.loads(payload))
                     if origin.evidence_type == EvidenceType.PRIMARY_PAPER:
-                        if OPENALEX_AUTHORSHIP in origin.raw or origin.source == "openalex":
+                        if not graph_unobserved(origin) and (OPENALEX_AUTHORSHIP in origin.raw or origin.source == "openalex"):
                             receipts[(fingerprint, revision)] = openalex_authorship(origin)
         return receipts
 
@@ -764,17 +855,15 @@ class ParadigmStore:
                 if previous:
                     if not config.PARADIGM_ALLOW_UPDATES:
                         continue
-                    if mixed_report_route(candidate):
-                        deliveries = conn.execute(
-                            "SELECT payload_json FROM report_deliveries WHERE paradigm_key=?",
-                            (candidate.key,),
-                        ).fetchall()
-                        # Deduplicate at publication, not by deleting research or
-                        # changing previously sealed report signatures.
-                        history = [candidate_from_dict(json.loads(value[0])) for value in deliveries]
-                        if (history and (candidate.prior_paper_support or paper_already_delivered(candidate, history))
-                                and not adds_weekly_event(candidate, history)):
-                            continue
+                    # The sealed rendering signature is not a novelty test.
+                    # Compare events against ALL deliveries, including ordinary papers.
+                    deliveries = conn.execute(
+                        "SELECT payload_json FROM report_deliveries WHERE paradigm_key=?",
+                        (candidate.key,),
+                    )
+                    history = [candidate_from_dict(json.loads(value[0])) for value in deliveries]
+                    if not history or not adds_weekly_event(candidate, history):
+                        continue
                     candidate.report_kind = "update"
                 else:
                     candidate.report_kind = (
@@ -1273,7 +1362,9 @@ class ParadigmStore:
                 """
                 UPDATE report_outbox
                 SET status='delivered', delivered_at=?, updated_at=?,
-                    last_error='', failure_kind='', report_content='',
+                    last_error='', failure_kind='',
+                    report_content=CASE WHEN json_extract(stats_json, '$.delivery_contract_version')=5
+                                        THEN report_content ELSE '' END,
                     quarantined_at=NULL
                 WHERE delivery_key=?
                 """,
@@ -1290,6 +1381,8 @@ class ParadigmStore:
 
     def build_route_history_index(self) -> RouteHistoryIndex:
         """Read historical route identities once for a stream of origin commits."""
+        from paradigms.mechanism_history import MechanismHistory
+        from runtime_clock import research_now
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -1297,10 +1390,11 @@ class ParadigmStore:
                 WHERE status != 'rejected'
                 """
             ).fetchall()
+            history = MechanismHistory.load(conn, research_now())
         return RouteHistoryIndex([
             (key, candidate_from_dict(json.loads(payload)))
             for key, payload in rows
-        ])
+        ], mechanism_history=history)
 
     def attach_history(
         self,
@@ -1310,30 +1404,38 @@ class ParadigmStore:
     ) -> list[ParadigmCandidate]:
         """先与跨周路线图对齐，再附回历史证据。
 
-        不能只依赖模型本周生成的 canonical key。相同能力边界可能随着论文
-        术语变化而改名；这里用路线、问题、机制词和覆盖领域做保守匹配。
+        先查同一工作，再比机制。新论文即使沿用旧名称，也不能仅凭名称继承历史。
         """
         index = history_index or self.build_route_history_index()
         previous_by_key = {}
         with self._connect() as conn:
             for candidate in candidates:
-                previous = index.get(candidate.key)
-                if previous is None:
-                    matches = [
-                        (_route_similarity(candidate, item), key, item)
-                        for key, item in index.relevant(candidate)
-                    ]
-                    score, key, previous = max(
-                        matches,
-                        default=(0.0, "", None),
-                        key=lambda item: item[0],
-                    )
-                    if previous is None or score < 0.42:
-                        previous = None
-                    else:
-                        candidate.key = key
+                if index.mechanism_history is not None:
+                    candidate.mechanism_questions = index.mechanism_history.questions(candidate)
+                relevant = dict(index.relevant(candidate))
+                named = index.get(candidate.key)
+                if named is not None:
+                    relevant[candidate.key] = named
+                matches = [(score, key) for key, item in relevant.items()
+                           if (score := _route_similarity(candidate, item)) > _MatchRank.TOPIC]
+                best = max((score for score, _ in matches), default=0)
+                winners = [key for score, key in matches if score == best]
+                previous = None
+                if len(winners) == 1:
+                    candidate.key = winners[0]
+                    previous = relevant[candidate.key]
+                elif named is not None or conn.execute(
+                    "SELECT 1 FROM paradigms WHERE paradigm_key=?", (candidate.key,)
+                ).fetchone():
+                    # A conflicting or ambiguous label must neither overwrite
+                    # its namesake nor inherit its evidence links at reload.
+                    ids = sorted(item.fingerprint for item in candidate.evidence
+                                 if item.evidence_type in ORIGIN_EVIDENCE_TYPES)
+                    candidate.key = split_key(candidate.key, "|".join(ids))
+                    previous = index.get(candidate.key)
                 if previous is not None:
                     previous_by_key[candidate.key] = previous
+                    candidate.mechanism_hints = {**active_hints(previous), **candidate.mechanism_hints}
                     candidate.lineage_path = list(
                         dict.fromkeys(
                             [
@@ -1442,11 +1544,34 @@ class ParadigmStore:
         A dated exact-work event is scheduling evidence, not a technical pass.
         Original source versions, past model judgments and delivery history stay.
         """
-        if not supporting:
-            return []
         from paradigms.propagation import recent_related_events, event_signature
+        from paradigms.models import _evidence_datetime
         from types import SimpleNamespace
+        cutoff = reference_time - timedelta(days=max(window_days, 1))
+        late = {}
         with self._connect() as conn:
+            # Work-specific preflight runs after discovery. An unprocessed
+            # paper may need another visit even if a feed drops its headline.
+            for fp, revision, raw in conn.execute("""SELECT fingerprint,revision,receipt FROM work_reviews
+                    WHERE reviewed>=? AND reviewed<? AND outcome!='screen_out'
+                      AND receipt LIKE '%"read_event_leads"%'""",
+                    (cutoff.isoformat(), reference_time.isoformat())):
+                try:
+                    receipt = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(receipt, dict) or not isinstance(receipt.get("read_event_leads"), list):
+                    continue
+                for lead in receipt["read_event_leads"]:
+                    if not isinstance(lead, dict):
+                        continue
+                    date = _evidence_datetime(lead.get("published_at"))
+                    token = lead.get("event")
+                    if (date and cutoff <= date <= reference_time and isinstance(token, str)
+                            and re.fullmatch(r"[0-9a-f]{64}", token)):
+                        late.setdefault((fp, revision), set()).add(token)
+            if not supporting and not late:
+                return []
             rows = conn.execute("""SELECT o.source_payload_json, e.payload_json, o.source_signature, e.last_analyzed_at FROM evidence_state e
                 JOIN origin_research_state o ON o.fingerprint=e.fingerprint
                 WHERE e.evidence_type IN ('primary_paper','technical_blog','concept_essay','original_implementation')
@@ -1461,6 +1586,8 @@ class ParadigmStore:
             events = recent_related_events(SimpleNamespace(evidence=[item]), supporting,
                 reference_time=reference_time, window_days=window_days)
             tokens = {event_signature(x) for x in events}
+            if not analyzed:
+                tokens.update(late.get((item.fingerprint, revision), ()))
             if tokens and (tokens - seen or not analyzed):
                 item.raw["event_recall_key"] = hashlib.sha256(json.dumps(sorted(tokens)).encode()).hexdigest()
                 item.raw["event_recall_seen"] = sorted(seen | tokens)
@@ -2078,41 +2205,43 @@ _ROUTE_STOPWORDS = {
 }
 
 
+class _MatchRank(float, Enum):
+    """Ordered identity evidence, never an additive score or technical verdict."""
+    NONE = 0.0
+    TOPIC = 0.2
+    PHRASE = 0.4
+    EXACT = 0.6
+    AXES = 0.8
+    SAME_WORK = 1.0
+
+
 def _route_similarity(
     current: ParadigmCandidate, historical: ParadigmCandidate
-) -> float:
-    # A report's different mechanisms share almost all publication metadata.
-    # Shared background/keywords must not collapse those independent children.
+) -> _MatchRank:
     current_reports = {
         item.fingerprint for item in current.evidence
         if item.raw.get("origin_kind") == "technical_report"
     }
-    if current.key != historical.key and any(
-        item.fingerprint in current_reports for item in historical.evidence
-    ):
-        return 0.0
+    if any(item.fingerprint in current_reports for item in historical.evidence):
+        return _MatchRank.SAME_WORK if current.key == historical.key else _MatchRank.NONE
     if _ordinary_origin_ids(current) & _ordinary_origin_ids(historical):
-        return 1.0
-    current_family = _route_tokens(current.route_family)
-    previous_family = _route_tokens(historical.route_family)
-    current_all = _candidate_route_tokens(current)
-    previous_all = _candidate_route_tokens(historical)
-    shared = current_all & previous_all
-    if len(shared) < 2:
-        return 0.0
-
-    family_score = _jaccard(current_family, previous_family)
-    content_score = _jaccard(current_all, previous_all)
-    current_domains = _candidate_domains(current)
-    previous_domains = _candidate_domains(historical)
-    domain_score = 1.0 if current_domains & previous_domains else 0.0
-    if (
-        current.route_family
-        and historical.route_family
-        and _compact(current.route_family) == _compact(historical.route_family)
-    ):
-        family_score = 1.0
-    return 0.45 * family_score + 0.4 * content_score + 0.15 * domain_score
+        return _MatchRank.SAME_WORK
+    match = mechanism_match(current, historical)
+    if match == "axes":
+        return _MatchRank.AXES
+    if match == "exact":
+        return _MatchRank.EXACT
+    if match == "phrase":
+        return _MatchRank.PHRASE
+    if current.key == historical.key:
+        if not current.mechanism and not historical.mechanism:
+            return _MatchRank.PHRASE  # Legacy profile-only snapshots.
+        if (match == "partial" and current.route_family
+                and current.route_family == historical.route_family and current.name == historical.name):
+            return _MatchRank.PHRASE
+    if len(_candidate_route_tokens(current) & _candidate_route_tokens(historical)) >= 2:
+        return _MatchRank.TOPIC
+    return _MatchRank.NONE
 
 
 def _ordinary_origin_ids(candidate: ParadigmCandidate) -> set[str]:
@@ -2156,24 +2285,6 @@ def _route_tokens(value: str) -> set[str]:
     return latin | chinese
 
 
-def _candidate_domains(candidate: ParadigmCandidate) -> set[str]:
-    return {
-        str(domain)
-        for evidence in candidate.evidence
-        for domain in (evidence.raw.get("frontier_domains") or [])
-        if domain
-    }
-
-
-def _jaccard(left: set[str], right: set[str]) -> float:
-    union = left | right
-    return len(left & right) / len(union) if union else 0.0
-
-
-def _compact(value: str) -> str:
-    return re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", value.casefold())
-
-
 def _merge_same_key_candidates(
     candidates: list[ParadigmCandidate],
 ) -> list[ParadigmCandidate]:
@@ -2188,6 +2299,8 @@ def _merge_same_key_candidates(
             for item in [*existing.evidence, *candidate.evidence]
         }
         existing.evidence = list(by_fingerprint.values())
+        existing.mechanism_hints.update(candidate.mechanism_hints)
+        existing.mechanism_questions.extend(candidate.mechanism_questions)
         existing.keywords = sorted(set(existing.keywords) | set(candidate.keywords))
         existing.innovation_types = sorted(
             set(existing.innovation_types) | set(candidate.innovation_types)
@@ -2220,10 +2333,14 @@ def _deep_checkpoint_input_signature(candidate: ParadigmCandidate) -> str:
         "skills/direction-momentum/SKILL.md",
         "rubrics/paradigm_rubric.json",
         "paradigms/evidence_association.py",
+        "paradigms/mechanism_links.py",
+        "paradigms/mechanism_evolution.py",
+        "paradigms/mechanism_history.py",
         "paradigms/evidence_validation.py",
         "sources/secondary_page_source.py",
         "sources/direction_signal_source.py",
         "sources/work_evidence_cache.py",
+        "sources/repository_trial_source.py",
         "sources/paradigm_evidence_source.py",
         "paradigms/search_receipts.py",
         "taxonomy/direction_channels.json",
@@ -2250,6 +2367,8 @@ def _deep_checkpoint_input_signature(candidate: ParadigmCandidate) -> str:
         ),
         "screening_rubric": candidate.screening_rubric,
     }
+    if candidate.mechanism_questions:
+        payload["mechanism_questions"] = candidate.mechanism_questions
     if candidate.prior_paper_support:
         payload["report_paper_continuity"] = {
             "prior_paper_support": candidate.prior_paper_support,

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from runtime_clock import research_now
-from .models import (ORIGIN_EVIDENCE_TYPES, EvidenceType, _evidence_datetime,
+from .models import (ORIGIN_EVIDENCE_TYPES, EvidenceType, _evidence_datetime, _material_uptake_delta,
                      safe_public_contact_target, material_metric_signature)
 from .evidence_association import countable_evidence, mechanism_digest, support_revision
 
@@ -23,6 +23,25 @@ DISCUSSION_TYPES = {EvidenceType.COMMUNITY_DISCUSSION, EvidenceType.SECONDARY_IN
 
 def work_reference(candidate, evidence):
     from sources.social_web_search_source import work_reference_reason
+    if evidence.source == "hackernews" and evidence.raw.get("relationship") == "native_paper_share":
+        from .paper_author_gate import _work_keys
+        from sources.hn_paper_source import paper_link_id
+        work = paper_link_id(evidence.raw.get("referenced_url"))
+        if work and any(item.evidence_type == EvidenceType.PRIMARY_PAPER
+                        and _work_keys(item).get("arxiv") == work for item in candidate.evidence):
+            return "stable_work_id"
+        return ""
+    if evidence.source == "read-web-article":
+        # Do not broadcast an already bound story to other papers by a
+        # prolific author through the looser search-snippet heuristics.
+        for key in ("secondary_read_receipt", "diffusion_receipt"):
+            receipt = evidence.raw.get(key)
+            origins = receipt.get("origins") if isinstance(receipt, dict) else None
+            if isinstance(origins, dict) and any(o.fingerprint in origins
+                    and origins[o.fingerprint] == support_revision(o)
+                    for o in candidate.evidence if o.evidence_type in ORIGIN_EVIDENCE_TYPES):
+                return "read_article_lead"
+        return ""
     return work_reference_reason(candidate, " ".join((evidence.title, evidence.summary, evidence.url,
                                 str(evidence.raw.get("referenced_url", "")))))
 
@@ -59,14 +78,70 @@ def _direct_post(item):
     return False
 
 
+def _article_digest(item):
+    return hashlib.sha256(json.dumps([item.title, item.authors, item.summary],
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
+def _article_matches(candidate, item):
+    """Require a real, attributed, separately published report, not an index.
+
+    Binding the story to a work never certifies independent validation.
+    """
+    from .evidence_validation import _same_actor_as_origin
+    from .work_identity import article_binding
+    from .models import _canonical_material_url
+    read = item.raw.get("secondary_read_receipt")
+    if (item.source != "read-web-article" or item.raw.get("indexed_discovery_only")
+            or not isinstance(read, dict) or read.get("version") != 1
+            or read.get("article_verified") is not True or read.get("route_key") != candidate.key
+            or not isinstance(read.get("origins"), dict)
+            or not item.url.startswith("https://") or not _canonical_material_url(item.url)
+            or read.get("url") != item.url or item.raw.get("document_source_url") != item.url
+            or read.get("published_at") != item.published_at
+            or not item.authors or read.get("byline") != item.authors
+            or not item.title or read.get("title") != item.title
+            or len(item.summary) < 200
+            or read.get("body_sha256") != hashlib.sha256(item.summary.encode()).hexdigest()
+            or _same_actor_as_origin(candidate, item)):
+        return {}, ""
+    host = urlsplit(item.url).hostname.removeprefix("www.")
+    matches, reason = {}, ""
+    for origin in candidate.evidence:
+        if origin.evidence_type not in ORIGIN_EVIDENCE_TYPES or not countable_evidence(candidate, origin):
+            continue
+        if host == (urlsplit(origin.url).hostname or "").removeprefix("www."):
+            return {}, ""
+        revision = support_revision(origin)
+        if read["origins"].get(origin.fingerprint) != revision:
+            continue
+        association = article_binding(origin, item.title, item.summary)
+        if association:
+            matches[origin.fingerprint] = revision
+            reason = association
+    return matches, reason
+
+
 def verified_diffusion(candidate, item):
     """A source-verified same-work post, not a claim of independent adoption."""
-    if item.evidence_type not in DISCUSSION_TYPES or not countable_evidence(candidate, item) or not _direct_post(item):
+    if item.evidence_type not in DISCUSSION_TYPES or not countable_evidence(candidate, item):
         return False
     receipt = item.raw.get("diffusion_receipt", {})
     if (not isinstance(receipt, dict) or receipt.get("fingerprint") != item.fingerprint
             or receipt.get("url") != item.url or receipt.get("published_at") != item.published_at
             or not _evidence_datetime(item.published_at)):
+        return False
+    if item.source == "read-web-article":
+        digest = receipt.get("article_sha256")
+        if (receipt.get("version") != 2 or item.raw.get("indexed_discovery_only")
+                or not isinstance(digest, str) or len(digest) != 64):
+            return False
+        if item.raw.get("content_scrubbed"):
+            if item.summary or item.authors:
+                return False
+        elif digest != _article_digest(item):
+            return False
+    elif not _direct_post(item) or "article_sha256" in receipt:
         return False
     current = _origin_versions(candidate)
     if receipt.get("version") == 1:
@@ -88,7 +163,18 @@ def certify_diffusion(candidate):
         valid = verified_diffusion(candidate, item)
         if valid and item.raw["diffusion_receipt"]["version"] == 2:
             continue
-        if not _direct_post(item) or not _evidence_datetime(item.published_at):
+        if not _evidence_datetime(item.published_at):
+            continue
+        if item.source == "read-web-article":
+            matches, reason = _article_matches(candidate, item)
+            if matches:
+                item.raw["diffusion_receipt"] = {"version": 2, "origins": matches,
+                    "binding": _binding_digest(candidate, matches), "article_sha256": _article_digest(item),
+                    "fingerprint": item.fingerprint, "url": item.url, "published_at": item.published_at,
+                    "association": reason, "meaning": "public_attention_not_technical_validation"}
+                item.raw["secondary_read_status"] = "verified_work_visibility"
+            continue
+        if not _direct_post(item):
             continue
         matches = {}
         reason = ""
@@ -161,24 +247,41 @@ def propagation_summary(candidate):
 
 
 def event_signature(item):
-    return hashlib.sha256(json.dumps([item.fingerprint, item.published_at,
-                         material_metric_signature(item.metrics)], sort_keys=True).encode()).hexdigest()
+    parts = [item.fingerprint, item.published_at, material_metric_signature(item.metrics)]
+    # A dated observation can move inside a single metric bucket. Preserve
+    # legacy signatures for ordinary posts and sub-threshold counter noise.
+    from .models import _material_metric_delta_amount
+    measured = _evidence_datetime(item.raw.get("metric_delta_observed_at"))
+    if measured and _material_metric_delta_amount(item):
+        parts.append(measured.isoformat())
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def current_event_lead(item, *, reference_time, window_days):
+    """The date of the measured change can differ from the post's date."""
+    published = _evidence_datetime(item.published_at)
+    if published and published > reference_time:
+        return False
+    if published and published >= reference_time - timedelta(days=max(window_days, 1)):
+        return True
+    return (not item.raw.get("indexed_discovery_only") and
+            _material_uptake_delta(item, reference_time=reference_time, window_days=window_days))
 
 
 def recent_related_events(candidate, supporting, *, reference_time=None, window_days=7):
     from .work_identity import alias_reason
     now = research_now(reference_time)
-    cutoff = now - timedelta(days=max(window_days, 1))
     existing = {event_signature(x) for x in candidate.evidence}
     return [x for x in supporting if x.evidence_type not in ORIGIN_EVIDENCE_TYPES
-            and (date := _evidence_datetime(x.published_at)) and cutoff <= date <= now
+            and current_event_lead(x, reference_time=now, window_days=window_days)
             and safe_public_contact_target("source", x.url) and event_signature(x) not in existing
-            and (work_reference(candidate, x) or any(
+            and (work_reference(candidate, x) or x.source != "read-web-article" and any(
                 alias_reason(o, x.title) == "project_name_lead" for o in candidate.evidence
                 if o.evidence_type in ORIGIN_EVIDENCE_TYPES))]
 
 
-def history_recall_plan(candidates, supporting, *, limit, reference_time=None, window_days=7):
+def history_recall_plan(candidates, supporting, *, limit, reference_time=None, window_days=7,
+                        verified_event_keys=()):
     """New events bypass the background polling count, never the Rubric.
 
     Input candidates arrive in durable least-recently-checked order. Pending
@@ -187,7 +290,8 @@ def history_recall_plan(candidates, supporting, *, limit, reference_time=None, w
     """
     events, background = [], []
     for item in candidates:
-        if recent_related_events(item, supporting, reference_time=reference_time, window_days=window_days):
+        if item.key in verified_event_keys or recent_related_events(
+                item, supporting, reference_time=reference_time, window_days=window_days):
             events.append(item)
         elif item.status != "rejected":
             background.append(item)

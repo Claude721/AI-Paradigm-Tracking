@@ -146,7 +146,9 @@ class ResearchServiceTests(unittest.IsolatedAsyncioTestCase):
         async def same_route(group):
             values = await self.analyze(group)
             for item in values:
-                item.canonical_name = "Same route"
+                # The shared operation establishes the same provisional route
+                # even though these two papers have different names.
+                item.mechanism = "用上一步预测误差控制隐状态写入。"
             return values
 
         async def enriched(group, _support):
@@ -189,6 +191,7 @@ class ResearchServiceTests(unittest.IsolatedAsyncioTestCase):
             values = await self.analyze(group)
             for item in values:
                 item.canonical_name = "Same route"
+                item.mechanism = "用上一步预测误差控制隐状态写入。"
             return values
 
         calls = 0

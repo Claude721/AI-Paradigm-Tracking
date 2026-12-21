@@ -14,7 +14,7 @@
 | [云端运行](CLOUD_AUTOMATION.md) | Workflow、状态恢复、邮件、制品与诊断 |
 | [受力分析后台交付](FORCE_PROJECT_HANDOFF.md) | 原周报与结构记录发送、专用凭据、独立云端补收及读回验收 |
 | [工程状态](PROJECT_HEALTH_REPORT.md) | 当前修复证据、已知缺口与下一步真实验收 |
-| [V0 验收计划](V0_REBUILD_PLAN.md) | 尚需的样本、整周、恢复与跨周验收 |
+| [V0 验收计划](V0_REBUILD_PLAN.md) | 取材、证据归属、跨周恢复与交付的工程检查，以及数据积累后的复盘 |
 | [信源说明](../信源说明.md) | 各类输入的角色、访问限制和内容清理 |
 | [信源验收](SOURCE_ACCEPTANCE.md) | 逐入口检查方法；文内旧运行表只代表当时结果 |
 | [API Key 复验](SOURCE_API_KEY_VERIFICATION.md) | 区分注入、鉴权、额度、反爬和解析故障 |

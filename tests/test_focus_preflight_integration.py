@@ -50,6 +50,19 @@ class WorkQueryTests(unittest.IsolatedAsyncioTestCase):
         for key, value in (("PARADIGM_RESEARCH_FOCUS_ENABLED", True), ("PARADIGM_DIRECTION_SIGNALS_ENABLED", False)):
             patcher = patch.object(config, key, value); patcher.start(); self.addCleanup(patcher.stop)
 
+    async def test_page_audit_scoped_to_current_query_does_not_persist_articles(self):
+        from tests.test_brief_and_momentum import web_lead
+        from sources.secondary_page_source import SecondaryPageReader
+        value = route(age=1)
+        lead = web_lead(value)
+        community = SimpleNamespace(search=AsyncMock(return_value=[lead]))
+        reader = SecondaryPageReader()
+        with patch.object(reader, "_page", AsyncMock(side_effect=ValueError("unavailable"))):
+            await WorkEvidenceCache().attach(value, community, pages=reader)
+        checkpoint = value.evidence[0].raw[CHECKPOINT]
+        self.assertEqual(checkpoint["page_audit"], {"failed_ValueError": 1})
+        self.assertNotIn(lead.summary, json.dumps(checkpoint))
+
     async def test_concurrent_mechanisms_share_queries_but_not_technical_validation(self):
         community = fake_community(); cache = WorkEvidenceCache()
         first, second = route(age=1), route(age=1); second.key = "another-mechanism"
@@ -133,6 +146,74 @@ class WorkQueryTests(unittest.IsolatedAsyncioTestCase):
         scrub_ephemeral_evidence(item.evidence[-1])
         kept, held, failed = await process._focus_before_deep([item], [], time.monotonic()+10, {}, persist=False)
         self.assertEqual(kept, [item]); self.assertFalse(held); self.assertFalse(failed)
+
+    async def test_focus_cannot_pool_two_works_to_cross_the_public_post_threshold(self):
+        from paradigms.momentum import momentum_assessment
+        for reverse in (False, True):
+            first, second = route(1), route(2)
+            shares = [post(first), post(second)]
+            for n, share in enumerate(shares):
+                share.metrics = {}
+                share.authors = [f"Reader {n}"]
+            first.evidence.extend([second.evidence[0], *shares])
+            if reverse:
+                first.evidence.reverse()
+            kept, held, failed = await focus_process()._focus_before_deep(
+                [first], [], time.monotonic()+10, {}, persist=False)
+            self.assertEqual((len(kept), len(held), len(failed)), (0, 1, 0))
+            self.assertEqual(momentum_assessment(first)["counts"]["public_attention"], 2)
+            self.assertEqual([x.raw["research_focus"]["basis"] for x in first.evidence
+                              if x.evidence_type == EvidenceType.PRIMARY_PAPER], [[], []])
+
+    async def test_only_the_bound_paper_keeps_attention_after_restart(self):
+        from paradigms.research_focus import admitted
+        value, other = route(1), route(2)
+        value.evidence.extend([other.evidence[0], post(value)])
+        certify_diffusion(value)
+        scrub_ephemeral_evidence(value.evidence[-1])
+        saved = candidate_from_dict(value.to_dict())
+        kept, held, failed = await focus_process()._focus_before_deep(
+            [saved], [], time.monotonic()+10, {}, persist=False)
+        self.assertEqual((len(kept), len(held), len(failed)), (1, 0, 0))
+        self.assertEqual([x.raw["research_focus"]["decision"] for x in saved.evidence[:2]],
+                         ["research", "watch"])
+        saved.evidence[0].raw["association_status"] = "unverified"
+        self.assertFalse(admitted(saved))
+        saved.evidence.pop(1)
+        kept, held, failed = await focus_process()._focus_before_deep(
+            [saved], [], time.monotonic()+10, {}, persist=False)
+        self.assertEqual((len(kept), len(held), len(failed)), (0, 1, 0))
+
+    async def test_one_platform_snapshot_and_one_official_release_cannot_promote_peer_papers(self):
+        from paradigms.models import TechnicalEvidence
+        first, second, code = [route(n).evidence[0] for n in range(1, 4)]
+        code.evidence_type = EvidenceType.ORIGINAL_IMPLEMENTATION
+        code.source, code.url = "official-repository-release", "https://github.com/lab/planner"
+        code.metrics = {"stars": 200}
+        mention = TechnicalEvidence(source="huggingface-papers", evidence_type=EvidenceType.COMMUNITY_DISCUSSION,
+            title=first.title, url="https://huggingface.co/papers/2609.00001", identifiers=first.identifiers,
+            published_at=NOW.isoformat(), metrics={"upvotes": 200})
+        value = route()
+        value.evidence = [first, second, code, mention]
+        self.assertEqual([[b["kind"] for b in assess(value, origin=o)["basis"]]
+                          for o in (first, second, code)],
+                         [["paper_platform_attention"], [], ["original_implementation_interest"]])
+
+    async def test_query_on_another_work_cannot_reassign_an_official_repository(self):
+        from paradigms.enrichment import _official_repository_evidence
+        value = route(1)
+        first, second = value.evidence[0], route(2).evidence[0]
+        code = _official_repository_evidence(first, "lab/latent-planner")
+        code.metrics = {"stars": 210}
+        value.evidence.extend([second, code])
+        hit = copy.deepcopy(code)
+        hit.raw = {"independence": "unverified"}
+        hit.metrics = {"stars": 300}
+        community = SimpleNamespace(search=AsyncMock(side_effect=[[], [hit]]))
+        await WorkEvidenceCache().attach(value, community)
+        self.assertEqual(value.evidence[-1].raw["origin_fingerprint"], first.fingerprint)
+        self.assertEqual(assess(value, origin=first)["decision"], "research")
+        self.assertEqual(assess(value, origin=second)["decision"], "watch")
 
     async def test_old_route_retains_substantive_association_and_excluded_evidence_stays_excluded(self):
         process = focus_process(); item = route(age=1)
@@ -247,6 +328,9 @@ class CombinedProductionTests(unittest.IsolatedAsyncioTestCase):
         def handle(request):
             calls.append(request)
             if request.url.host == "hn.algolia.com":
+                if request.url.path == "/api/v1/search_by_date":
+                    return httpx.Response(503) if fail_hn else httpx.Response(200, json={
+                        "hits": [], "nbHits": 0, "page": 0, "nbPages": 0, "exhaustiveNbHits": True})
                 return httpx.Response(503) if fail_hn else httpx.Response(200, json={"hits": [{
                     "objectID": "7001", "title": request.url.params["query"], "url": "https://arxiv.org/abs/2609.00001",
                     "created_at": (NOW-timedelta(days=1)).isoformat(), "author": "Actual Public Reader",
@@ -279,7 +363,8 @@ class CombinedProductionTests(unittest.IsolatedAsyncioTestCase):
         with patch("httpx.AsyncClient", side_effect=factory):
             result = await process.run(reference_time=NOW)
         self.assertEqual(len(process.pending_delivery), 1, result)
-        self.assertEqual(sum(call.url.host == "hn.algolia.com" for call in calls), 1)
+        self.assertCountEqual([call.url.path for call in calls if call.url.host == "hn.algolia.com"],
+                              ["/api/v1/search", "/api/v1/search_by_date"])
         self.assertEqual(result["research_focus"]["research"], 1)
         self.assertIn(CHECKPOINT, process.pending_delivery[0].evidence[0].raw)
 

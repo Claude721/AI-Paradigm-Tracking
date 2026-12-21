@@ -30,6 +30,7 @@ from paradigms.models import (
 )
 from paradigms.researcher_identity import same_verified_researcher
 from paradigms.evidence_association import countable_evidence, profile_references_origin
+from paradigms.mechanism_evolution import comparison_for_editor
 from paradigms.authorship import candidate_authorship
 from paradigms.momentum import editorial_priority, momentum_assessment, momentum_evidence
 from sources.direction_signal_source import context_for_report
@@ -288,13 +289,17 @@ class ParadigmReportGenerator:
                        "## 接下来真正值得盯的信号\n\n"
                        "继续核验机制、独立承接与发布时间；本轮处理事实和具体故障保留在运行审计中。")
         else:
-            states = [momentum_assessment(item, record_limit=0)["state"] for item in candidates]
+            ledgers = [momentum_assessment(item, record_limit=1) for item in candidates]
+            states = [ledger["state"] for ledger in ledgers]
+            platform_count = sum(bool(ledger["work_attention"]) for ledger in ledgers)
+            platform_note = (f"其中 {platform_count} 条有论文平台互动记录，仅代表工作可见度。" if platform_count else "")
             action_count = states.count("external_action")
             attention_count = states.count("observed_attention")
             early_count = states.count("early_signal")
             frame = (f"# AI 技术范式雷达\n\n> {date}\n\n## 本期研究 Memo\n\n"
                      f"本期 {len(candidates)} 条技术进展：{action_count} 条已有外部行动证据，"
                      f"{attention_count} 条已有可核验传播，{early_count} 条仍属早期机制信号。"
+                     f"{platform_note}"
                      "按此顺序阅读，每条只解释关键改动、证据边界与讨论势能。"
                      "外部行动可能是分析、复现或采用，不等于好评或整个方向已成热潮。\n\n"
                      "## 接下来真正值得盯的信号\n\n"
@@ -586,6 +591,7 @@ def _candidate_dossier(item: ParadigmCandidate) -> dict:
     }
     return {
         "current_work_contribution": item.contribution_review,
+        "mechanism_comparison": comparison_for_editor(item, {primary_material_url(v) for v in primary_sources}),
         "propagation_assessment": item.propagation_assessment,
         "momentum_assessment": momentum_assessment(item),
         "direction_context": context_for_report(item),
@@ -680,9 +686,12 @@ def _compact_route_dossier(item: ParadigmCandidate) -> dict:
     momentum evidence, not a second copy of every raw discovery document.
     """
 
+    sources = _primary_sources(item)
+    comparison = comparison_for_editor(item, {primary_material_url(v) for v in sources})
     primary, primary_overflow = _bounded_route_evidence(
-        _primary_sources(item),
+        sources,
         char_budget=22_000,
+        comparison_urls={row["url"] for row in comparison.get("passages", [])},
     )
     momentum_items = _momentum_evidence(item)
     momentum, momentum_overflow = _bounded_route_evidence(
@@ -695,6 +704,7 @@ def _compact_route_dossier(item: ParadigmCandidate) -> dict:
 
     return {
         "current_work_contribution": item.contribution_review,
+        "mechanism_comparison": comparison_for_editor(item, {row["url"] for row in primary}),
         "propagation_assessment": item.propagation_assessment,
         "momentum_assessment": momentum_assessment(item),
         "direction_context": context_for_report(item),
@@ -747,12 +757,19 @@ def _bounded_route_evidence(
     evidence: list[TechnicalEvidence],
     *,
     char_budget: int,
+    comparison_urls=(),
 ) -> tuple[list[dict], dict[str, object]]:
     records = []
     used = 0
     overflow: list[TechnicalEvidence] = []
+    if comparison_urls:
+        evidence = sorted(evidence, key=lambda item: primary_material_url(item) not in comparison_urls)
     for value in evidence:
         record = _evidence_dossier(value)
+        if record["url"] in comparison_urls and len(record["document_excerpt"]) > char_budget // 3:
+            from sources.arxiv_document_source import _distributed_text_excerpt
+            record["document_excerpt"] = _distributed_text_excerpt(
+                str(value.raw.get("document_excerpt", "")), limit=char_budget // 3)
         record["source"] = str(record.get("source", ""))[:120]
         record["title"] = str(record.get("title", ""))[:500]
         record["url"] = str(record.get("url", ""))[:1500]
@@ -814,6 +831,7 @@ def _editorial_frame_payload(
             "report_kind": candidate.report_kind,
             "thesis": candidate.thesis[:700],
             "problem_shift": candidate.problem_shift[:500],
+            "mechanism": candidate.mechanism[:500],
             "why_now": candidate.why_now[:400],
             "trend_interpretation": _audited_momentum_text(candidate, _momentum_evidence(candidate))[2][:500],
             "momentum_assessment": momentum_assessment(candidate, record_limit=3),
@@ -1220,6 +1238,10 @@ def _primary_sources(candidate: ParadigmCandidate) -> list[TechnicalEvidence]:
     ]
     current = [value for value in sources if not value.raw.get("historical")]
     historical = [value for value in sources if value.raw.get("historical")]
+    if len(historical) > 3:
+        comparison = comparison_for_editor(candidate, {primary_material_url(v) for v in sources})
+        compared = {row["url"] for row in comparison.get("passages", [])}
+        historical.sort(key=lambda item: primary_material_url(item) not in compared)
     # 新报告列出本轮所有直接材料；进展更新再补最多三个路线起点，既能
     # 回到原始工作，也避免跨周证据积累把索引膨胀成论文清单。
     selected = [*current, *historical[:3]]
@@ -1485,9 +1507,10 @@ def _attach_researcher_index(
         lines.append("")
         for fact in authorship.get(route, []):
             affiliation = "；".join(fact.affiliations) or "原文尚未可靠对应到此作者"
+            label = "本工作机构（OpenAlex 记录）" if fact.source_url.startswith("https://openalex.org/") else "本工作署名机构"
             lines.append(
                 f"- 原文署名：{_markdown_label(fact.name)}（{_markdown_label(fact.role)}）；"
-                f"本工作署名机构：{_markdown_label(affiliation)}；"
+                f"{label}：{_markdown_label(affiliation)}；"
                 f"[署名来源](<{fact.source_url}>)。"
             )
         if not profiles:
@@ -1704,6 +1727,8 @@ def _grounded_http_urls(candidates: list[ParadigmCandidate]) -> set[str]:
     urls: set[str] = set()
     for candidate in candidates:
         context = context_for_report(candidate)
+        urls.update(_normalized_url(fact.source_url) for fact in candidate_authorship(candidate)
+                    if safe_public_contact_target("source", fact.source_url))
         for topic in context.get("topics", []):
             for record in [*topic.get("media", []), *topic.get("jobs", []), topic.get("paper_activity", {})]:
                 target = str(record.get("url", ""))

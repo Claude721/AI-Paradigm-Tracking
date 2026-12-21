@@ -139,6 +139,103 @@ def _batch_from_payload(value):
     )
 
 
+def _sealed_indexes(conn, before, stage, build, memo, *, since=None):
+    """Materialize once per sealed snapshot. Replay uses only a private in-memory memo."""
+    rows = conn.execute("""SELECT campaign_id,updated_at,reference_time FROM research_campaigns
+        WHERE status='delivered' AND julianday(reference_time)<julianday(?)
+        AND julianday(updated_at)<julianday(?) ORDER BY julianday(reference_time),campaign_id""",
+        (before.isoformat(), before.isoformat())).fetchall()
+    for campaign, stamp, reference in rows:
+        if since is not None and datetime.fromisoformat(reference) <= since:
+            continue
+        key = campaign + ":" + stamp
+        if memo is not None:
+            links = memo.get((stage, key))
+        else:
+            cached = conn.execute("SELECT result_json FROM research_stage_cache WHERE stage=? AND input_signature=?",
+                                  (stage, key)).fetchone()
+            links = json.loads(cached[0]) if cached else None
+        if links is None:
+            raw, = conn.execute("SELECT discovery_json FROM research_campaigns WHERE campaign_id=?", (campaign,)).fetchone()
+            links = build(json.loads(raw)["origins"], datetime.fromisoformat(reference))
+            if memo is not None:
+                memo[stage, key] = links
+            else:
+                conn.execute("INSERT OR IGNORE INTO research_stage_cache VALUES (?,?,?,?)",
+                             (stage, key, _encode(links), _now()))
+        yield links
+
+
+def recent_queries(conn, before, days, *, memo=None):
+    """Last actual visit in overlapping sealed windows. No earlier hits enter the current evidence."""
+    from datetime import timedelta
+    from paradigms.research_agenda import query_visit
+    since = before - timedelta(days=days)
+    def build(origins, clock):
+        visits = []
+        for payload in origins:
+            try:
+                if not payload.get("raw", {}).get("work_search_checkpoint"):
+                    continue
+                visit = query_visit(technical_evidence_from_dict(payload), clock, days)
+                if visit:
+                    visits.append([clock.isoformat(), visit["key"], visit["rotatable"]])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue  # No reliable observation; do not defer the work.
+        return visits
+
+    latest = {}
+    def remember(stamp, key, rotatable):
+        when = datetime.fromisoformat(stamp)
+        if key not in latest or when >= latest[key][0]:
+            latest[key] = when, rotatable is True
+
+    for visits in _sealed_indexes(conn, before, f"query-visits-v3:{days}", build, memo, since=since):
+        for row in visits:
+            remember(*row)
+    # The discovery snapshot can be smaller than the selection census.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_reviews'").fetchone():
+        rows = conn.execute("""SELECT c.reference_time, w.receipt FROM work_reviews w
+            JOIN research_campaigns c ON c.campaign_id=w.campaign
+            WHERE c.status='delivered' AND c.ordinary_days=?
+            AND julianday(c.reference_time)>julianday(?) AND julianday(c.reference_time)<julianday(?)
+            AND julianday(c.updated_at)<julianday(?) AND julianday(w.reviewed)<julianday(?)
+            AND w.receipt LIKE '%"query_visit"%'""",
+            (days, since.isoformat(), before.isoformat(), before.isoformat(), before.isoformat()))
+        for stamp, raw in rows:
+            visit = json.loads(raw).get("query_visit")
+            if isinstance(visit, dict) and isinstance(visit.get("key"), str):
+                remember(stamp, visit["key"], visit.get("complete") and visit.get("rotatable"))
+    return {key for key, (_, rotatable) in latest.items() if rotatable}
+
+
+def paper_work_links(conn, before, *, memo=None):
+    from paradigms.paper_author_gate import graph_observations
+    def build(origins, reference):
+        return graph_observations(technical_evidence_from_dict(i) for i in origins
+                                  if i.get("source") == "openalex" or
+                                  "openalex" in (i.get("raw", {}).get("also_seen_on") or ()))
+    result = {}
+    for links in _sealed_indexes(conn, before, "paper-graph-observations-v1", build, memo):
+        result.update(links)
+    return result
+
+
+def paper_history(conn, before, registry, *, memo=None):
+    """This metadata index is never consulted by the author gate."""
+    import hashlib
+    from paradigms.paper_author_gate import POLICY, _KNOWN_INSTITUTIONS
+    from paradigms.paper_history import fold, snapshot
+    policy = _encode([POLICY, sorted(_KNOWN_INSTITUTIONS), registry["specialized_topics"]])
+    stage = "paper-history-v1:" + hashlib.sha256(policy.encode()).hexdigest()
+    def build(origins, reference):
+        return snapshot(origins, reference, registry)
+    result = {}
+    for records in _sealed_indexes(conn, before, stage, build, memo):
+        fold(result, records)
+    return result
+
+
 def _campaign(row):
     reference = datetime.fromisoformat(row[1])
     if reference.tzinfo is None or row[6] not in {"discovering", "researching", "ready", "waiting_delivery", "delivered", "superseded"}:
@@ -205,9 +302,18 @@ class CampaignStore:
             return self.get(key)
 
     def supersede(self, key):
-        """Archive an unfinished plan without completing/discarding its tasks."""
-        with self.store._connect() as conn:
-            conn.execute("UPDATE research_campaigns SET status='superseded', updated_at=? WHERE campaign_id=? AND status IN ('discovering','researching','ready')", (_now(), key))
+        """Retire the plan while preserving already committed source judgments."""
+        with self.store.transaction(), self.store._connect() as conn:
+            stamp = _now()
+            changed = conn.execute("UPDATE research_campaigns SET status='superseded', updated_at=? WHERE campaign_id=? AND status IN ('discovering','researching','ready')", (stamp, key))
+            if changed.rowcount:
+                # A crash can split the single-origin commit from reconcile().
+                # Seal only an exact, still analyzed input from the old scope.
+                conn.execute("""UPDATE campaign_work AS w SET status='completed', updated_at=?
+                    WHERE campaign_id=? AND kind='origin' AND status='pending'
+                      AND EXISTS (SELECT 1 FROM evidence_state e JOIN origin_research_state o USING(fingerprint)
+                          WHERE e.fingerprint=w.object_key AND o.source_signature=w.input_revision
+                          AND e.last_analyzed_at IS NOT NULL)""", (stamp, key))
 
     def upgrade_execution_contract(self, key, *, target_version=4):
         """Migrate an undelivered v3 plan without changing its clock or work.
@@ -378,16 +484,21 @@ class CampaignStore:
 
     def complete_refresh(self, key, keys):
         # Called in the transaction that saves the checked snapshots.
+        from paradigms.mechanism_history import save_review
         with self.store._connect() as conn:
             for object_key in keys:
                 row = conn.execute("SELECT status FROM paradigms WHERE paradigm_key=?", (object_key,)).fetchone()
                 snapshots = self.store.load_candidate_snapshots([object_key])
                 if row and row[0] != "pending_deep" and snapshots and self.store.candidate_inputs_current(snapshots[0]):
+                    revision = conn.execute("SELECT input_revision FROM campaign_work WHERE campaign_id=? AND kind='refresh' AND object_key=?", (key, object_key)).fetchone()
+                    if revision:
+                        save_review(conn, key, "refresh", revision[0], snapshots[0])
                     conn.execute("UPDATE campaign_work SET status='completed', reason='checked', updated_at=? WHERE campaign_id=? AND kind='refresh' AND object_key=?", (_now(), key, object_key))
 
     def reconcile(self, key):
         """Derive receipts from committed state, never from in-memory returns."""
         from database.paradigm_store import _deep_checkpoint_input_signature, _persistable_candidate
+        from paradigms.mechanism_history import save_review
         with self.store.transaction():
             campaign = self.get(key, load_discovery=False)
             bounded = campaign.stats.get("delivery_contract_version") in {2, 3, 4, 5}
@@ -447,6 +558,7 @@ class CampaignStore:
                     closed = item is not None and item.status != "pending_deep" and self.store.candidate_inputs_current(item) and rev == _deep_checkpoint_input_signature(item)
                     conn.execute("UPDATE campaign_work SET status=?, updated_at=? WHERE campaign_id=? AND kind='deep' AND object_key=?", ("completed" if closed else "pending", _now(), key, object_key))
                     if closed:
+                        save_review(conn, key, "deep", rev, item)
                         conn.execute("UPDATE campaign_work SET status='completed', reason='superseded_by_completed_deep', updated_at=? WHERE campaign_id=? AND kind='refresh' AND object_key=?", (_now(), key, object_key))
         return self.snapshot(key)
 
@@ -548,6 +660,10 @@ class CampaignStore:
             require_completed_research({"research_incomplete": False, "coverage_incomplete": False, "frontier_coverage": campaign.discovery.coverage})
         if any(item.key not in self.candidate_keys(key) for item in candidates):
             raise ResearchNotCompleteError(["报告候选不属于已闭合研究批次"])
+
+    def paper_work_links(self, before):
+        with self.store._connect() as conn:
+            return paper_work_links(conn, before)
 
     def cache_get(self, stage, signature):
         with self.store._connect() as conn:

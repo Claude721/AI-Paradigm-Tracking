@@ -32,7 +32,7 @@ from research_watchlist import (
 )
 
 from runtime_clock import research_now
-from sources.publication_dates import arxiv_publication_dates
+from sources.publication_dates import arxiv_citation, arxiv_publication_dates
 from sources.document_limits import bounded_document_get
 
 logger = logging.getLogger(__name__)
@@ -255,6 +255,7 @@ class OfficialRepositoryReleaseSource:
                 for item, repository, readme in repository_details
             }
             primary_targets.discard("")
+            citations = {}
 
             async def verify_primary(
                 url: str,
@@ -267,6 +268,11 @@ class OfficialRepositoryReleaseSource:
                     response.raise_for_status()
                     if is_nonresearch_page(str(response.url), response.text):
                         raise ValueError("External primary target is an account or challenge page")
+                    if match := _ARXIV_ABS.fullmatch(url):
+                        final = _ARXIV_ABS.fullmatch(str(response.url))
+                        if not final or final[1] != match[1]:
+                            raise ValueError("Different paper landing URL")
+                        citations[url] = arxiv_citation(response.text, match[1])
                     return (
                         url,
                         True,
@@ -415,6 +421,10 @@ class OfficialRepositoryReleaseSource:
                 )
                 if value
             )[:16_000]
+            citation = citations.get(primary_url, {})
+            if primary_url in citations:
+                title = citation.get("title") or title
+                material_summary = citation.get("summary", "")[:16_000]
             classification = classify_publication(
                 title=title,
                 url=primary_url,
@@ -422,18 +432,14 @@ class OfficialRepositoryReleaseSource:
                 metadata=str(repository.get("description", "")),
                 official=True,
             )
-            arxiv_match = re.search(
-                r"arxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5})(?:v\d+)?",
-                primary_url,
-                re.IGNORECASE,
-            )
+            arxiv_match = _ARXIV_ABS.fullmatch(primary_url)
             primary_host = (
                 urlparse(primary_url).hostname or ""
             ).casefold().removeprefix("www.")
             is_paper = bool(arxiv_match or primary_host == "doi.org")
             identifiers = {}
             if arxiv_match:
-                identifiers["arxiv"] = arxiv_match.group(1)
+                identifiers["arxiv"] = re.sub(r"v\d+$", "", arxiv_match[1])
             results.append(
                 TechnicalEvidence(
                     source=self.source_name,
@@ -445,6 +451,7 @@ class OfficialRepositoryReleaseSource:
                     title=title,
                     url=primary_url,
                     summary=material_summary,
+                    authors=citation.get("authors", []),
                     # 仓库创建时间是发布事件时间，不是它所链接论文/博客的
                     # 发布时间。只有从外部材料本身解析到的日期才能填这里。
                     published_at=str(
@@ -472,6 +479,7 @@ class OfficialRepositoryReleaseSource:
                             f"外部一手材料 {primary_url}"
                         ),
                         "canonical_source_url": primary_url,
+                        **({"arxiv_id": arxiv_match[1]} if arxiv_match else {}),
                         "github_repositories": [repository_url],
                         "release_event_url": repository_url,
                         "release_event_at": created_at,
@@ -725,11 +733,8 @@ def _repository_origin_qualification(
     )
     if any(token in name for token in noise_names):
         return False, "仓库名称表现为列表、示例、文档或聚合入口"
-    noise_phrases = (
-        "curated list of", "collection of papers", "paper list",
-        "awesome list", "daily papers", "reading list",
-    )
-    if any(phrase in body[:3000].casefold() for phrase in noise_phrases):
+    from paradigms.evidence_association import repository_catalog
+    if repository_catalog(body):
         return False, "README 表明它是聚合/论文列表而非原创机制"
     if len(body) < 800:
         return False, "README 少于 800 字符，无法复核技术 intervention"
@@ -805,6 +810,9 @@ def _repository_native_origin(
     )
 
 
+_ARXIV_ABS = re.compile(r"https?://(?:export\.)?arxiv\.org/abs/(\d{4}\.\d{4,5}(?:v\d+)?)/?", re.I)
+
+
 def _linked_primary_material(owner_id: str, readme: str, homepage: str) -> str:
     allowed_hosts = {"arxiv.org", "doi.org"}
     for source in RESEARCH_SOURCES:
@@ -857,11 +865,27 @@ def _linked_primary_material(owner_id: str, readme: str, homepage: str) -> str:
         if allowed(value.rstrip(".,);]>\"'"))
     ]
 
-    def dedupe(values: list[str]) -> list[str]:
-        return list(dict.fromkeys(value for value in values if value))
+    def landing(value):
+        # A Markdown paper and its BibTeX url={...} are often the same work.
+        # Preserve the edition. Do not strip arbitrary braces from other URLs.
+        match = re.fullmatch(r"https?://(?:export\.)?arxiv\.org/(?:abs|pdf|html)/"
+                             r"(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?/?\}?", value, re.I)
+        return "https://arxiv.org/abs/" + match[1] if match else value
 
+    def dedupe(values: list[str]) -> list[str]:
+        return list(dict.fromkeys(landing(value) for value in values if value))
+
+    homepage_value = landing(homepage_value)
     explicit = dedupe(explicit)
     all_urls = dedupe(all_urls)
+    # A descriptive title may be the link label. Only accept direct attribution,
+    # never a generic citation in a related-work paragraph.
+    attributed = dedupe(re.findall(
+        r"\b(?:from (?:our|the) paper|our (?:paper|technical report)|official implementation of)"
+        r"\s*[:：]?\s*\[[^\]]{4,320}\]\((https?://arxiv\.org/(?:abs|pdf)/[\d.v]+)\)",
+        readme or "", re.I))
+    if not explicit and len(attributed) == 1 and _ARXIV_ABS.fullmatch(attributed[0]):
+        return attributed[0]
     if explicit:
         # A README may cite many papers. Only an explicitly labelled paper/report
         # link may outrank the repository's declared homepage.

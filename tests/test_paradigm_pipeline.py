@@ -1405,6 +1405,8 @@ class ParadigmPipelineTests(unittest.TestCase):
 
             item.evidence.append(paper("3"))
             score_candidate(item)
+            item.freshness_assessment = assess_candidate_freshness(
+                item, reference_time=datetime(2026, 7, 19, tzinfo=timezone.utc), window_days=7)
             updated = store.prepare_report([item])
             self.assertEqual(len(updated), 1)
             self.assertEqual(updated[0].report_kind, "update")

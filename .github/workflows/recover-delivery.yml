@@ -65,7 +65,8 @@ jobs:
           if not rows:
               raise SystemExit('没有可恢复状态，拒绝从空状态重建')
           latest = max(rows, key=lambda row: (row['created_at'], row['id']))
-          if latest['name'] != 'paradigm-radar-v0-state-' + os.environ['SOURCE_RUN_ID']:
+          import re
+          if not re.fullmatch('paradigm-radar-v0-state-' + os.environ['SOURCE_RUN_ID'] + r'(?:-attempt-[1-9][0-9]*)?',latest['name']):
               raise SystemExit('已有更新状态，停止，不能覆盖新运行')
           digest = latest.get('digest', '')
           if not digest.startswith('sha256:'):
@@ -91,7 +92,7 @@ jobs:
       - name: 保存修复前原始状态备份
         uses: actions/upload-artifact@v7
         with:
-          name: delivery-recovery-backup-${{ github.run_id }}
+          name: delivery-recovery-backup-${{ github.run_id }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             .private/recovery-before/source-state.zip
             .private/recovery-before/source.json
@@ -115,7 +116,7 @@ jobs:
       - name: 保存恢复后待投递状态
         uses: actions/upload-artifact@v7
         with:
-          name: paradigm-radar-v0-state-${{ github.run_id }}
+          name: paradigm-radar-v0-state-${{ github.run_id }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             .private/recovery-after/paradigm_radar.db
             .private/recovery-after/state-meta.json
@@ -126,7 +127,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: delivery-recovery-audit-${{ github.run_id }}
+          name: delivery-recovery-audit-${{ github.run_id }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             .private/recovery-after/recovery_summary.json
             logs/offline_checks.json

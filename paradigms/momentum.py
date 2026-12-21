@@ -5,11 +5,12 @@ one event, not multiple actors. Missing metrics stay missing. No API/model I/O.
 """
 from __future__ import annotations
 
+import copy
 from urllib.parse import urlsplit, urlunsplit
 import math
 
-from .evidence_association import countable_evidence
-from .models import (EvidenceType, _evidence_datetime, is_verified_substantive_discussion,
+from .evidence_association import countable_evidence, references_origin, support_revision
+from .models import (ORIGIN_EVIDENCE_TYPES, EvidenceType, _evidence_datetime, is_verified_substantive_discussion,
                      nonnegative_number, _canonical_material_url)
 from .propagation import verified_diffusion
 from runtime_clock import research_now
@@ -20,6 +21,33 @@ UPTAKE_TYPES = {EvidenceType.PEER_REVIEW, EvidenceType.INDEPENDENT_REPLICATION,
     EvidenceType.SECONDARY_INTERPRETATION, EvidenceType.PRODUCT_ADOPTION}
 METRICS = {"stars", "forks", "citations", "score", "upvotes", "comments", "likes",
            "retweets", "reposts", "replies"}
+
+
+def _for_work(candidate, origin, items):
+    """Narrow route evidence before grouping URLs or counting distinct posters.
+
+    Validate a multi-work receipt against the intact route. A projection
+    containing just one origin would invalidate a post that links to both.
+    Retain single-work route audits even when their private text is gone.
+    """
+    key = origin.fingerprint
+    if not any(x.evidence_type in ORIGIN_EVIDENCE_TYPES and x.fingerprint != key
+               for x in candidate.input_evidence):
+        yield from items
+        return
+    work = copy.copy(candidate)
+    work.evidence = [origin]
+    revision = support_revision(origin)
+    for item in items:
+        if not countable_evidence(work, item):
+            continue
+        if item.raw.get("diffusion_receipt"):
+            if (verified_diffusion(candidate, item)
+                    and item.raw["diffusion_receipt"].get("origins", {}).get(key) == revision):
+                yield item
+        elif (item.raw.get("relationship") == "paper_linked_repository"
+              or references_origin(work, item)):
+            yield item
 
 
 def momentum_evidence(candidate):
@@ -68,14 +96,40 @@ def _kind(candidate, item):
     return "bibliographic_context"
 
 
-def momentum_assessment(candidate, *, record_limit=8):
+def platform_attention(candidate):
+    """First-party counters retained on the paper, independent of MAIN's
+    mechanism selection. No secondary/excluded document is read here."""
+    from sources.publication_dates import arxiv_identifier
+    papers = {}
+    for item in candidate.evidence:
+        if item.evidence_type != EvidenceType.PRIMARY_PAPER or not countable_evidence(candidate, item):
+            continue
+        featured = _evidence_datetime(item.raw.get("hf_featured_at"))
+        work = arxiv_identifier(item)
+        if not work or not featured or featured > research_now():
+            continue
+        counters = {key: item.metrics[key] for key in ("upvotes", "num_comments")
+                    if type(item.metrics.get(key)) is int and item.metrics[key] >= 0}
+        if not any(counters.values()):
+            continue
+        # No sum across mirrors. Preserve a single observed pair, not a
+        # synthetic maximum across observations of different ages.
+        row = {"paper": work, "platform": "Hugging Face Papers", "metrics": counters,
+               "boundary": "收录工作的站内互动快照，不是本周增量、独立讨论、复现或机制验证"}
+        if work not in papers or len(counters) > len(papers[work]["metrics"]):
+            papers[work] = row
+    return [papers[key] for key in sorted(papers)]
+
+
+def momentum_assessment(candidate, *, record_limit=8, origin=None):
     """Source-bound action cards; neither fame nor raw search volume can rank.
 
     Direction context is separate from work-specific uptake and never changes
     this state. Field growth and actual hiring still need their own units.
     """
     groups = {}
-    for item in momentum_evidence(candidate):
+    items = momentum_evidence(candidate)
+    for item in (items if origin is None else _for_work(candidate, origin, items)):
         key = _event_url(item.url)
         groups.setdefault(key, []).append(item)
     records = []
@@ -113,6 +167,7 @@ def momentum_assessment(candidate, *, record_limit=8):
         "scope": "当前工作及已核验的机制关联；不是全方向声量普查",
         "counts": {kind: sum(record["kind"] == kind for record in records) for kind in priority},
         "records": records[:max(record_limit, 0)],
+        "work_attention": platform_attention(candidate)[:max(record_limit, 0)],
         "overflow_record_count": max(len(records) - max(record_limit, 0), 0),
         "available_context_dimensions": sorted(set(available)),
         "unmeasured_dimensions": ["实际资本到位/全方向投入变化", "经历史消歧的人才入场"]

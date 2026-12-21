@@ -255,6 +255,17 @@ class OpenAlexSource:
                 for item in authorships
                 if item.get("author", {}).get("display_name")
             }
+            # A name-keyed map cannot distinguish two authors with the same
+            # name. Do not combine the ID of one with the other's institution.
+            from collections import Counter
+            from paradigms.researcher_identity import normalized_person_name
+            counts = Counter(map(normalized_person_name, authors))
+            for name in authors:
+                if counts[normalized_person_name(name)] != 1:
+                    author_openalex_map.pop(name, None)
+                    author_affiliations.pop(name, None)
+            corresponding = [name for entry in authorships if entry.get("is_corresponding") is True
+                             and (name := entry.get("author", {}).get("display_name")) in author_openalex_map]
             topic = work.get("primary_topic") or {}
             abstract = _restore_abstract(work.get("abstract_inverted_index"))
             frontier_domains = _work_frontier_domains(work)
@@ -294,6 +305,8 @@ class OpenAlexSource:
                         "author_openalex_ids": author_ids,
                         "author_openalex_map": author_openalex_map,
                         "author_affiliations": author_affiliations,
+                        **({"author_roles": {name: "通讯作者" for name in corresponding}}
+                           if corresponding else {}),
                         "frontier_domains": frontier_domains,
                     },
                 )

@@ -131,6 +131,8 @@ PAPER_AUTHOR_INSTITUTION_ALIASES = (
     "University of California Berkeley", "UC Berkeley", "加州大学伯克利分校",
     "Carnegie Mellon University", "CMU", "卡内基梅隆大学", "New York University", "NYU", "纽约大学",
     "Harvard University", "Princeton University", "University of Washington",
+    "University of Pennsylvania", "UPenn", "宾夕法尼亚大学", "Brown University",
+    "University of Michigan", "University of California, Los Angeles", "UCLA",
     "University of Oxford", "University of Cambridge", "ETH Zurich", "ETH Zürich", "EPFL",
     "Tsinghua University", "清华大学", "Peking University", "北京大学", "Zhejiang University", "浙江大学",
     "Shanghai Jiao Tong University", "上海交通大学", "Fudan University", "复旦大学",
@@ -452,6 +454,9 @@ RESEARCH_SOURCES: tuple[dict, ...] = (
 
 # 仅用于反向核对论文的团队署名，不扩展仓库发现范围。登录名 → 机构署名前缀。
 PAPER_TEAM_REPOSITORY_OWNERS = {"Tencent-Hunyuan": "Tencent"}
+
+# Exact collective bylines only. Not reputation aliases or personal employers.
+PAPER_COLLECTIVE_BYLINES = {"KlingAI Research": "Kuaishou Kling AI"}
 
 # 官方 GitHub 组织是“发布事件雷达”，不是范式背书。仓库链接外部一手
 # 论文/技术页时优先使用外部原点；没有外链时，只有结构化 README 与代码

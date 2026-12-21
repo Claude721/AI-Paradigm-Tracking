@@ -46,6 +46,30 @@ def mention(title):
 
 
 class AgendaReplay(unittest.IsolatedAsyncioTestCase):
+    def test_explicit_baseline_is_a_lead_not_an_external_action_or_new_event(self):
+        from paradigms.research_focus import trial_lead
+        item = canary()
+        method = "We propose TestUnit, a new gating mechanism. "
+        result = r"TestUnit improves the success rate from 71.7\% to 85.0\%."
+        item.summary = method + result
+        self.assertEqual(trial_lead(item)["result_quote"], result)
+        self.assertEqual(assess(probe(item))["basis"][0]["kind"], "author_reported_trial_lead")
+        self.assertEqual(assess_candidate_freshness(probe(item), reference_time=NOW, window_days=7)["decision"], "defer")
+        for measured in ("TestUnit reduces mean policy inference latency from 137.25 to 93.25 ms.",
+                         "The ablation study shows that the proposed filtering mechanism increases the normalized task score from 16.7 to 53.1.",
+                         "Experiments show the benefits of our method, improving answer accuracy from 0.36 to 0.54."):
+            item.summary = method + measured
+            self.assertEqual(trial_lead(item)["result_quote"], measured)
+        for negative in ("Our model improves accuracy from 90% to 80%.",
+                         "Our approach increases latency from 100ms to 120ms.",
+                         "We reduce memory usage from 1GB to 0.8ms.",
+                         "TestUnit may improve accuracy from 12 to 19.",
+                         "Our model does not improve throughput from 3 to 6.",
+                         "AnotherMethod improves accuracy from 12 to 20.",
+                         "Previous work reduces latency from 120ms to 80ms."):
+            item.summary = method + negative
+            self.assertEqual(trial_lead(item), {}, negative)
+
     def setUp(self):
         self.enterContext(research_window(NOW, lookback_days=7))
         self.enterContext(patch.object(config, "PARADIGM_RESEARCH_FOCUS_ENABLED", True))
@@ -54,6 +78,57 @@ class AgendaReplay(unittest.IsolatedAsyncioTestCase):
         self.process = focus_process()
         self.process.store = self.store
         self.options = dict(reference_time=NOW, days=30, ordinary_days=7, include_recent_arxiv_revisions=True)
+
+    async def test_comparative_trial_without_number_buys_review_not_publication(self):
+        paper = canary()
+        paper.summary = ("We introduce a block diffusion model with pre-answer gating. "
+                         "Across streaming benchmarks, our model achieves lower first-output latency "
+                         "and higher throughput than autoregressive streaming models.")
+        # A metadata byline with no mapping must not shadow numbered evidence.
+        html = HEADER.replace("Figure caption", TITLE).replace("<p>", '<meta name="citation_author" content="Zifeng Wang"><p>', 1)
+        self.process.paper_author_gate = PaperAuthorGate(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, text=html)))
+        chosen = await self.process._select_origin_scope([paper], time.monotonic()+10, {})
+        self.assertEqual(chosen, [paper])
+        from paradigms.authorship import candidate_authorship
+        projected = probe(paper)
+        self.process.paper_author_gate.project(projected)
+        self.assertIn("Peking University", candidate_authorship(projected)[0].affiliations)
+        projected.evidence[0].source_revision = "changed"
+        self.assertFalse(candidate_authorship(projected)[0].affiliations)
+        receipt = paper.raw["research_focus"]["basis"][0]
+        self.assertEqual(receipt["kind"], "author_reported_trial_lead")
+        self.assertIn(receipt["result_quote"], paper.summary)
+        from scripts.replay_agenda import observed_trial_review
+        row = self.process._review_rows[paper.fingerprint]
+        comparison = observed_trial_review(paper, row, row)
+        self.assertEqual(comparison["local_focus"], "research")
+        self.assertEqual(comparison["primary_only_freshness"], "defer")
+        self.assertIsNone(observed_trial_review(paper, row, dict(row, revision="different")))
+        negative = canary()
+        negative.summary = paper.summary.replace("lower first-output latency and higher throughput", "lower accuracy")
+        self.assertEqual(assess(probe(negative))["decision"], "watch")
+        self.assertEqual(assess_candidate_freshness(probe(paper), reference_time=NOW, window_days=7)["decision"], "defer")
+        for phrase in ("may achieve", "does not achieve", "will achieve", "expects to achieve"):
+            negative = canary()
+            negative.summary = paper.summary.replace("achieves", phrase)
+            self.assertEqual(assess(probe(negative))["decision"], "watch")
+
+    async def test_mirrors_have_one_slot_not_one_shared_verdict(self):
+        import copy
+        item = canary()
+        peer = copy.deepcopy(item)
+        peer.identifiers["doi"] = "10.48550/arXiv.2611.38688"
+        peer.raw["rotation_revision"] = "archive"
+        self.assertNotEqual(peer.fingerprint, item.fingerprint)
+        for order in ([item, peer], [peer, item]):
+            agenda = Agenda(order, options=self.options)
+            self.assertEqual(agenda.rank(agenda.order), [item])
+            self.assertEqual(agenda.rows[peer.fingerprint]["representative"], item.fingerprint)
+            self.assertNotIn("identity_rank", agenda.rows[peer.fingerprint])
+        peer.summary += "Correction"
+        agenda = Agenda([peer, item], options=self.options)
+        self.assertEqual(len(agenda.rank(agenda.order)), 2)
 
     async def test_full_population_identity_and_evidence_before_model(self):
         paper = canary()
@@ -113,6 +188,19 @@ class AgendaReplay(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.process._select_origin_scope([unknown, canary()], time.monotonic()+10, stats))
         self.process.analyzer.prefetch_origin_eligibility.assert_not_awaited()
         self.assertEqual(stats["work_census"]["outcomes"], {"identity_retry":2})
+
+    def test_pre_agenda_history_uses_only_as_of_deliveries_with_graph_id(self):
+        paper = graph_peer(origin(1))
+        paper.raw["frontier_domains"] = ["foundation_models"]
+        paper.identifiers["arxiv"] = paper.url.rsplit("/", 1)[1]
+        value = probe(paper)
+        self.store.save_candidates([value])
+        with self.store._connect() as conn:
+            self.store._mark_candidate_reported(conn, value, Path("one.md"), NOW.isoformat(), delivery_key="one")
+        self.assertEqual(self.store.work_memory(NOW)[1], {})
+        history = self.store.work_memory(NOW + timedelta(days=1))[1]
+        self.assertEqual(history[("https://openalex.org/A10", "foundation_models")],
+                         {"arxiv:" + paper.identifiers["arxiv"]})
 
     async def test_memory_uses_disambiguated_people_and_distinct_works(self):
         old, new = graph_peer(origin(1)), graph_peer(origin(2))

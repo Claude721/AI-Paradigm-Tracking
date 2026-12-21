@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from .models import ParadigmCandidate, ParadigmExtraction, normalize_paradigm_name
+from .models import ParadigmCandidate, ParadigmExtraction
+from .mechanism_links import (active_axes, extraction_hints, legacy_labels_agree,
+                              mechanism_match, shared_forms, split_key)
 
 
 def cluster_extractions(extractions: list[ParadigmExtraction]) -> list[ParadigmCandidate]:
@@ -14,6 +16,8 @@ def cluster_extractions(extractions: list[ParadigmExtraction]) -> list[ParadigmC
     for item in accepted:
         key = item.normalized_key
         best_key = _find_similar_group(item, groups)
+        if best_key is None and key in groups:
+            key = split_key(key, item.evidence.fingerprint)
         groups[best_key or key].append(item)
 
     return [_build_candidate(key, items) for key, items in groups.items()]
@@ -86,35 +90,37 @@ def _find_similar_group(
     item: ParadigmExtraction,
     groups: dict[str, list[ParadigmExtraction]],
 ) -> str | None:
-    item_words = _keyword_set(item)
-    item_parent = normalize_paradigm_name(item.lineage_parent)
+    # Resolve work identity before similarity, even if an unrelated group
+    # has already claimed the same provisional name.
     for key, members in groups.items():
-        representative = members[0]
-        if (item.normalized_key != key
-                and item.evidence.fingerprint == representative.evidence.fingerprint
-                and item.evidence.raw.get("origin_kind") == "technical_report"):
+        for other in members:
+            if item.evidence.fingerprint != other.evidence.fingerprint:
+                continue
+            if (item.normalized_key == other.normalized_key or all(
+                    value.evidence.raw.get("origin_kind") != "technical_report" for value in (item, other))):
+                return key
+    # An indexed report child has a durable execution identity of its own.
+    if item.mechanism_id:
+        return None
+    matches = []
+    for key, members in groups.items():
+        if any(other.evidence.fingerprint == item.evidence.fingerprint or other.mechanism_id for other in members):
             continue
-        if (item.evidence.fingerprint == representative.evidence.fingerprint
-                and item.evidence.raw.get("origin_kind") != "technical_report"
-                and representative.evidence.raw.get("origin_kind") != "technical_report"):
-            return key  # One ordinary original has one hypothesis, in any language.
-        if item_parent and normalize_paradigm_name(representative.lineage_parent) not in {"", item_parent}:
-            continue
-        other_words = _keyword_set(representative)
-        union = item_words | other_words
-        overlap = len(item_words & other_words) / len(union) if union else 0.0
-        if item.normalized_key == key or overlap >= 0.55:
-            return key
-    return None
+        if all(_compatible(item, other) for other in members):
+            views = [shared_forms(value) for value in [item, *members] if active_axes(value)]
+            if views and not set.intersection(*views):
+                continue
+            matches.append(key)
+    return matches[0] if len(matches) == 1 else None
 
 
-def _keyword_set(item: ParadigmExtraction) -> set[str]:
-    values = item.keywords or item.canonical_name.split()
-    return {
-        normalize_paradigm_name(value)
-        for value in values
-        if len(normalize_paradigm_name(value)) >= 2
-    }
+def _compatible(item, other):
+    match = mechanism_match(item, other)
+    if match in {"axes", "exact", "phrase"}:
+        return True
+    if active_axes(item) and active_axes(other):
+        return False
+    return legacy_labels_agree(item, other)
 
 
 def _build_candidate(
@@ -140,6 +146,7 @@ def _build_candidate(
         problem_shift=lead.problem_shift,
         design_philosophy=lead.design_philosophy,
         mechanism=lead.mechanism,
+        mechanism_hints=extraction_hints(items),
         technical_explanation=lead.technical_explanation,
         application_value=lead.application_value,
         why_now=lead.why_now,

@@ -214,7 +214,7 @@ def _repair_weekly_publication(store, job, route_fragments, *, recovery_parent=F
         ParadigmReportGenerator, _publication_route_violations,
         _route_fragment_key, _editorial_violations,
     )
-    from paradigms.weekly_delivery import publication_stats
+    from paradigms.weekly_delivery import current_research_keys, publication_stats
     from run_audit import run_audit
 
     selected, drafts, fragments = [], [], {}
@@ -223,8 +223,13 @@ def _repair_weekly_publication(store, job, route_fragments, *, recovery_parent=F
     # Reconcile is a research operation: it may reopen work when model/policy
     # configuration changes. Delivery only reads the committed ledger.
     ledger = store.campaigns.snapshot(job.stats["research_campaign"]["campaign_id"])
-    closed = {row["key"] for row in ledger["execution_receipts"]
-              if row["kind"] in {"deep", "refresh"} and row["outcome"] == "completed"}
+    if recovery_parent:
+        # plan_recovery already verifies the exact snapshot except the
+        # status-only legacy requeue, restored after the replacement commits.
+        closed = {row["key"] for row in ledger["execution_receipts"]
+                  if row["kind"] in {"deep", "refresh"} and row["outcome"] == "completed"}
+    else:
+        closed = current_research_keys(store, job.candidates, ledger, frozen=job.stats["research_campaign"])
     for item in job.candidates:
         key = _route_fragment_key(item)
         # Persisted old-policy keys are associated with this frozen input,
@@ -312,8 +317,8 @@ async def _deliver_paradigm_job(store, generator, job, *, recovered: bool,
 
     report_path = generator.output_dir / job.report_name
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    if (stats.get("delivery_contract_version") == 5 and _publication_repair_allowed
-            and any(not store.candidate_inputs_current(item) for item in job.candidates)):
+    from paradigms.weekly_delivery import publication_current
+    if _publication_repair_allowed and not publication_current(store, job):
         repaired = _repair_weekly_publication(store, job, _weekly_fragments(store, job))
         return await _deliver_paradigm_job(store, generator, repaired, recovered=recovered,
                                           _publication_repair_allowed=False)
@@ -465,6 +470,14 @@ async def _deliver_paradigm_job(store, generator, job, *, recovered: bool,
             )
             raise
 
+    # Rendering is asynchronous. Check the exact judgments again before
+    # handing the artifact to the sender or recording local confirmation.
+    if not publication_current(store, job):
+        if not _publication_repair_allowed:
+            raise ResearchNotCompleteError(["周报重封后研究检查点再次变化，保留待交付快照"])
+        repaired = _repair_weekly_publication(store, job, _weekly_fragments(store, job))
+        return await _deliver_paradigm_job(store, generator, repaired, recovered=recovered,
+                                          _publication_repair_allowed=False)
     stats["report_path"] = str(report_path)
     audit_summary = run_audit.write(
         stats,

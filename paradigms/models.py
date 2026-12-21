@@ -217,7 +217,7 @@ def _material_uptake_delta(
         return False
     observed = _evidence_datetime(evidence.raw.get("metric_delta_observed_at"))
     now = research_now(reference_time)
-    if not observed or not now - timedelta(days=max(window_days, 1)) <= observed <= now + timedelta(days=1):
+    if not observed or not now - timedelta(days=max(window_days, 1)) <= observed <= now:
         return False
 
     return _material_metric_delta_amount(evidence)
@@ -331,12 +331,12 @@ def _qualifying_current_uptake(
     raw = evidence.raw or {}
     if raw.get("indexed_discovery_only"):
         return False, "仅为搜索索引命中"
+    published = _evidence_datetime(evidence.published_at)
+    if published and published > research_now(reference_time):
+        return False, "事件晚于当前研究时刻"
     if candidate is not None:
         from .propagation import verified_diffusion
         if verified_diffusion(candidate, evidence):
-            published = _evidence_datetime(evidence.published_at)
-            if published and published > research_now(reference_time):
-                return False, "传播事件晚于当前研究时刻"
             return True, "已核验当前工作的公开传播事件；不等于独立技术验证"
     relationship = str(raw.get("relationship", "")).casefold()
     independence = str(raw.get("independence", "")).casefold()
@@ -445,7 +445,8 @@ def assess_candidate_freshness(
                 dated_primary.append((published, evidence))
                 day_precision = (len(evidence.published_at) == 10
                     or evidence.raw.get("publication_date_precision") == "day"
-                    or bool(re.fullmatch(r"\d{4}[-/]\d{2}[-/]\d{2}", str(evidence.raw.get("source_published_at", "")))))
+                    or (evidence.raw.get("publication_date_precision") != "second" and
+                        bool(re.fullmatch(r"\d{4}[-/]\d{2}[-/]\d{2}", str(evidence.raw.get("source_published_at", ""))))))
                 if day_precision and published < cutoff < published + timedelta(days=1):
                     imprecise_primary.append(evidence)
             else:
@@ -459,7 +460,7 @@ def assess_candidate_freshness(
             reference_time=now, window_days=window_days, candidate=candidate
         )
         current_date = bool(
-            published and cutoff <= published <= now + timedelta(days=1)
+            published and cutoff <= published <= now
         )
         if qualifying and (
             current_date
@@ -472,7 +473,7 @@ def assess_candidate_freshness(
     recent_primary = [
         evidence
         for published, evidence in dated_primary
-        if cutoff <= published <= now + timedelta(days=1)
+        if cutoff <= published <= now
     ]
     latest_primary = max((value for value, _ in dated_primary), default=None)
     if recent_primary:
@@ -961,6 +962,9 @@ class ParadigmExtraction:
     # Program-owned identity for an indexed report mechanism. A model's prose
     # rename must not create another execution task for the same seed.
     mechanism_id: str = ""
+    # Optional SUB comparison terms, never proof of a mechanism or uptake.
+    mechanism_axes: dict[str, str] = field(default_factory=dict)
+    functional_axes: dict[str, str] = field(default_factory=dict)
 
     @property
     def normalized_key(self) -> str:
@@ -1011,6 +1015,10 @@ class ParadigmCandidate:
     excluded_evidence: list[TechnicalEvidence] = field(default_factory=list)
     # Positive, route-scoped mechanism association; never source metadata.
     mechanism_origin_support: dict[str, Any] = field(default_factory=dict)
+    mechanism_hints: dict[str, Any] = field(default_factory=dict)
+    # Private references to prior questions. Never include these in evidence,
+    # report URLs, attribution, freshness or technical scoring.
+    mechanism_questions: list[dict[str, Any]] = field(default_factory=list)
     # Earlier, versioned paper judgments carried into a mixed report route for
     # revalidation. They do not authorize evidence for a changed mechanism.
     prior_paper_support: dict[str, Any] = field(default_factory=dict)
@@ -1182,12 +1190,12 @@ def candidate_from_dict(payload: dict[str, Any]) -> ParadigmCandidate:
         lists={
             "open_questions", "objective_momentum_signals", "publisher_evidence",
             "innovation_types", "lineage_path", "keywords", "evidence",
-            "researchers",
+            "researchers", "mechanism_questions",
         },
         mappings={
             "mental_model", "community_coverage", "community_search_receipts", "screening_rubric", "direction_context",
             "rubric_assessment", "freshness_assessment",
-            "deep_checkpoint_synthesis_rubric", "mechanism_origin_support", "prior_paper_support",
+            "deep_checkpoint_synthesis_rubric", "mechanism_origin_support", "mechanism_hints", "prior_paper_support",
         },
         numbers={
             "novelty_score", "solidity_score", "scope_score", "momentum_score",

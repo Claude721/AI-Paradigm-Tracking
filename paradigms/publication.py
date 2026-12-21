@@ -230,6 +230,21 @@ def classify_publication(
     )
 
 
+def report_preview(item):
+    """A documented report deserves its own index, never a technical pass."""
+    return bool(item.raw.get("required_report_document") or (
+        item.raw.get("origin_kind") == "technical_report" and
+        str(item.raw.get("origin_classification_reason", "")).startswith((
+            "explicit_document_metadata:", "official_document_with_system_scope",
+            "inferred_system_scope_report"))))
+
+
+def mark_report_title_page(item):
+    item.raw.update(origin_kind="technical_report",
+                    origin_classification_reason="explicit_document_metadata:arxiv_title_page",
+                    document_format="technical_report")
+
+
 def report_query_terms() -> tuple[str, ...]:
     """供不同发现源共享可维护的显式文档词表；它不是唯一召回车道。"""
 

@@ -113,6 +113,25 @@ class FocusContracts(unittest.TestCase):
         evidence.title = "Another paper"; evidence.identifiers = {"arxiv": "2609.99999"}
         self.assertEqual(assess(item)["decision"], "watch")
 
+    def test_platform_snapshot_without_companion_post_needs_same_work_time_and_metric(self):
+        item = route(age=1)
+        paper = item.evidence[0]
+        from sources.publication_dates import arxiv_identifier
+        work = arxiv_identifier(paper)
+        url = "https://huggingface.co/papers/" + work
+        paper.raw.update(also_seen_on=["huggingface-papers"], discovery_url=url, num_comments=12,
+                         hf_featured_at=(NOW-timedelta(days=1)).isoformat())
+        paper.metrics["num_comments"] = 12
+        self.assertEqual(assess(item)["basis"][0]["kind"], "paper_platform_attention")
+        for key, value in [("discovery_url", url + "9"), ("num_comments", 2),
+                           ("hf_featured_at", (NOW-timedelta(days=15)).isoformat())]:
+            with patch.dict(paper.raw, {key: value}):
+                self.assertEqual(assess(item)["decision"], "watch")
+        item.evidence.append(TechnicalEvidence(source="huggingface-papers",
+            evidence_type=EvidenceType.COMMUNITY_DISCUSSION, title=paper.title, url=url,
+            identifiers=paper.identifiers, published_at=paper.raw["hf_featured_at"], metrics={"comments":12}))
+        self.assertEqual(len(assess(item)["basis"]), 1)
+
     def test_single_job_not_enough_two_direction_dimensions_can_guide_research(self):
         item = route(age=1)
         background = {"topics": [{"topic": "某方向", "selection_scope": "specific_direction", "jobs": [{"url": "https://jobs.example/1"}], "media": []}]}

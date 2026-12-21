@@ -39,6 +39,9 @@ def source_signature(item, *, ignore_organization=False):
         "arxiv_comment": str(item.raw.get("arxiv_comment", "")),
         "linked_research_documents": linked,
     }
+    for field in ("declared_release_urls", "hf_project_hint"):
+        if item.raw.get(field):
+            payload[field] = item.raw[field]
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 

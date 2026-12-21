@@ -83,6 +83,9 @@ def adds_weekly_event(candidate, delivered):
         events = snapshot.freshness_assessment.get("current_uptake_evidence", ())
         urls = {event.get("url") for event in events}
         old_urls.update(urls)
+        old_metric_events.update((event["url"], event["material_metric_observed_at"])
+                                 for event in events if event.get("url")
+                                 and event.get("material_metric_observed_at"))
         # For pre-upgrade delivery history, the persisted evidence can identify
         # the already reported measurement without rejudging its freshness.
         old_metric_events.update(

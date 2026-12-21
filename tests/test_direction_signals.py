@@ -113,6 +113,39 @@ class DirectionProtocolTests(unittest.TestCase):
 
 
 class DirectionCollectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direction_reaches_unqueried_origins_but_not_other_work_or_week(self):
+        import time
+        from paradigms.research_focus import assess_candidates, assess
+        client, calls = self.client()
+        one, two = route(), route()
+        two.key += "-second"
+        second = two.evidence[0]
+        second.url = "https://arxiv.org/abs/2610.99999"
+        second.identifiers = {"arxiv": "2610.99999"}
+        lookup = AsyncMock()
+        enricher = SimpleNamespace(direction_signals=client, preflight_community=lookup,
+                                   _attach_support=lambda *_: None)
+        with research_window(NOW), patch.object(config, "PARADIGM_DIRECTION_SIGNALS_ENABLED", True):
+            outcomes = await assess_candidates([one, two], [], enricher=enricher,
+                analyzer=SimpleNamespace(), deadline=time.monotonic()+30, stats={},
+                query_keys={one.evidence[0].fingerprint})
+            self.assertEqual(outcomes, ["research", "research"])
+            self.assertEqual(len(calls), 4)
+            lookup.assert_awaited_once()
+            self.assertEqual(second.raw["research_focus"]["preflight_status"]["community_preflight"], "not_executed")
+            self.assertEqual(second.raw["research_focus"]["basis"][0]["kind"], "direction_resource_activity")
+            other = copy.deepcopy(one.evidence[0])
+            two.evidence.append(other)
+            self.assertEqual(assess(two, origin=other)["decision"], "watch")
+            second.summary += " Changed revision."
+            second.source_revision = "replacement"
+            self.assertEqual(assess(two, origin=second)["decision"], "watch")
+        with research_window(NOW+timedelta(days=1)):
+            self.assertTrue(context_for_report(one))
+            self.assertEqual(assess(one)["decision"], "watch")
+            await client.attach([one])
+            self.assertEqual(len(calls), 8)
+
     def client(self, *, broken_media=False, bad_atom=False):
         calls = []
         def handle(request):

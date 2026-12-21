@@ -361,7 +361,15 @@ class PaperAuthorGateTests(unittest.IsolatedAsyncioTestCase):
                 }.get(change, {})
                 if change == "canonical_source_url":
                     other.raw["canonical_source_url"] = other.url
-                merged, = _merge_origins([paper, graph, other])
+                records = _merge_origins([paper, graph, other])
+                if change in {"arxiv", "doi"}:
+                    # Two incompatible stable works now stay separate, so
+                    # the foreign record cannot revoke the original's proof.
+                    self.assertEqual(len(records), 2)
+                    self.assertIsNotNone(records[0].raw.get(OPENALEX_AUTHORSHIP))
+                    self.assertIsNone(records[1].raw.get(OPENALEX_AUTHORSHIP))
+                    continue
+                merged, = records
                 self.assertIsNone(merged.raw.get(OPENALEX_AUTHORSHIP))
                 gate = PaperAuthorGate(transport=httpx.MockTransport(lambda req: httpx.Response(429)))
                 await gate.check([merged], time.monotonic()+5)

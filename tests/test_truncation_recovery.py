@@ -89,6 +89,30 @@ class StageRecoveryTests(unittest.IsolatedAsyncioTestCase):
         run_audit.reset()
         self.addCleanup(run_audit.reset)
 
+    async def test_prefilter_length_retains_complete_siblings_repairs_only_missing(self):
+        from tests.test_paradigm_pipeline import paper
+        a, b = paper("1"), paper("2")
+        valid = dict(fingerprint=a.fingerprint, decision="full_review", reason="review")
+        draft = '{"decisions":[' + json.dumps(valid) + ',{"fingerprint":"cut'
+        client, create = client_for(response(draft), response({"decisions":[
+            dict(valid, decision="screen_out"), dict(valid, fingerprint=b.fingerprint)]}))
+        result = await ParadigmAnalyzer(client=client, model="offline").prefetch_origin_eligibility([a, b])
+        self.assertEqual(result, {a.fingerprint:("full_review", "review"), b.fingerprint:("full_review", "review")})
+        self.assertEqual(create.await_count, 2)
+        prompt = create.await_args.kwargs["messages"][0]["content"]
+        self.assertIn(b.fingerprint, prompt)
+        self.assertNotIn(a.fingerprint, prompt)
+
+    async def test_prefilter_respects_per_decision_output_budget(self):
+        from tests.test_paradigm_pipeline import paper
+        items = [paper(str(i)) for i in range(24)]
+        client, create = client_for(*(response({"decisions":[dict(fingerprint=i.fingerprint,
+            decision="full_review") for i in items[start:start+8]]}) for start in (0, 8, 16)))
+        result = await ParadigmAnalyzer(client=client, model="offline").prefetch_origin_eligibility(items)
+        self.assertEqual(len(result), 24)
+        self.assertEqual(create.await_count, 3)
+        self.assertTrue(all(call.kwargs["max_tokens"] <= 4000 for call in create.await_args_list))
+
     async def test_complete_truncated_synthesis_passes_real_contract_in_one_call(self):
         item = fixture.mixed_candidate()
         client, create = client_for(response(fixture.synthesis_payload([0])))

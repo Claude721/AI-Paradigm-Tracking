@@ -106,6 +106,29 @@ def sanitize(value):
     return clean(value)
 
 
+def read_mail_attachment(path):
+    """A single ZIP, or any part of the same complete, byte-exact ZIP."""
+    path = Path(path)
+    _no_symlinks(path)
+    match = re.fullmatch(r"(.+\.zip)\.([0-9a-f]{64})\.part(\d{3})of(\d{3})", path.name)
+    if not match:
+        return path.read_bytes()
+    name, digest, index, total = match.groups()
+    count = int(total)
+    if not 1 <= int(index) <= count <= 999 or not path.is_file():
+        raise ArchiveError("Invalid review part")
+    data = bytearray()
+    for n in range(1, count + 1):
+        part = path.with_name(f"{name}.{digest}.part{n:03d}of{count:03d}")
+        _no_symlinks(part)
+        if not part.is_file() or not 0 < part.stat().st_size <= MAX_BUNDLE_BYTES * 2 - len(data):
+            raise ArchiveError("Missing or oversized review part")
+        data.extend(part.read_bytes())
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ArchiveError("Review attachment checksum mismatch")
+    return bytes(data)
+
+
 def read_bundle(data):
     if len(data) > MAX_BUNDLE_BYTES * 2:
         raise ArchiveError("Review ZIP exceeds size limit")

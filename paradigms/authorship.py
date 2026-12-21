@@ -27,18 +27,29 @@ def individual_name(value: str) -> str:
     if not plausible_researcher_name(value) or collective:
         return ""
     from .reputation import resolve_organization
-    from research_watchlist import OFFICIAL_GITHUB_ORGANIZATIONS
+    from research_watchlist import OFFICIAL_GITHUB_ORGANIZATIONS, PAPER_COLLECTIVE_BYLINES
     # A verified organization's public login can be a collective byline even
     # when the lab-name directory intentionally does not equate the entire
     # corporation with a particular research lab. Do not broaden reputation
     # aliases merely to distinguish an organization from a natural person.
     organization_logins = {item["login"].casefold() for item in OFFICIAL_GITHUB_ORGANIZATIONS}
-    return "" if (resolve_organization(value) is not None
+    return "" if (value in PAPER_COLLECTIVE_BYLINES or resolve_organization(value) is not None
                   or value.casefold() in organization_logins) else value
 
 
+def _byline(evidence):
+    # Some archived HTML conversions replaced part of the arXiv byline with
+    # lab names. Never union arbitrary aggregator names or infer a new order.
+    original = evidence.raw.get("all_authors")
+    if (evidence.source == "arxiv" and evidence.authors and isinstance(original, list)
+            and original and all(isinstance(n, str) for n in original)
+            and original[0] == evidence.authors[0] and individual_name(original[0])):
+        return original
+    return evidence.authors
+
+
 def _names(evidence):
-    names = list(dict.fromkeys(name for raw in evidence.authors
+    names = list(dict.fromkeys(name for raw in _byline(evidence)
                                if (name := individual_name(raw))))
     if not names:
         # Old HTML hydration kept roles but dropped the author list. Split
@@ -63,6 +74,8 @@ _INSTITUTION = re.compile(r"\b(?:university|universität|institute|institution|s
 
 
 def _clean_affiliation(value):
+    value = re.sub(r"^\s*affiliation\s*:\s*", "", value, flags=re.I)
+    value = re.sub(r"\s+Technical Report\s+(?:No\.?\s*)?[A-Z]{2,12}-\d[\d-]*\s*$", "", value)
     value = re.split(r"\b(?:Email|Correspondence|Corresponding author|Work completed|Abstract)\b\s*:?", value, maxsplit=1, flags=re.I)[0]
     value = re.sub(r"\S+@\S+", "", value).strip(" ,;†‡*∗")
     value = re.sub(r"\s+", " ", value)
@@ -142,6 +155,28 @@ def _header_affiliations(evidence, names):
     return result
 
 
+def _valid_fields(values, names):
+    people = {name.casefold() for name in names}
+    return list(dict.fromkeys(v for raw in values if isinstance(raw, str)
+                              and (v := _clean_affiliation(raw)) and v.casefold() not in people))
+
+
+def merge_byline(evidence, parsed):
+    """Enrich a source-owned roster. HTML order must not redefine first author."""
+    roster = _byline(evidence) or parsed["authors"]
+    evidence.authors = list(roster)
+    existing = evidence.raw.get("author_affiliations", {})
+    merged = {}
+    for name in roster:
+        for mapping in (existing, parsed["author_affiliations"]):
+            values = mapping.get(name) if isinstance(mapping, dict) else None
+            if isinstance(values, list) and (valid := _valid_fields(values, roster)):
+                merged[name] = valid
+                break
+    if merged or existing:
+        evidence.raw["author_affiliations"] = merged
+
+
 def source_authorship(evidence, *, limit=None):
     if evidence.evidence_type not in ORIGIN_EVIDENCE_TYPES:
         return []
@@ -177,9 +212,9 @@ def source_authorship(evidence, *, limit=None):
             if marker and re.search(r"[*∗]", marker.group(1)):
                 role = "共同第一作者"
         values = affiliations.get(name, [])
-        values = [v.strip() for v in values if isinstance(v, str) and v.strip()]
+        values = _valid_fields(values, names)
         if not values:
-            values = recovered.get(name, [])
+            values = _valid_fields(recovered.get(name, []), names)
         facts.append(SourceAuthorship(name, role, tuple(dict.fromkeys(values)), url,
                                       evidence.fingerprint, evidence.source_revision))
     # Priority order is byline order, not alphabetic JSON dictionary order.
@@ -189,13 +224,36 @@ def source_authorship(evidence, *, limit=None):
 
 
 def candidate_authorship(candidate, *, limit=3):
+    from dataclasses import replace
     from .evidence_association import countable_evidence
+    from .paper_author_gate import presentation_proof, presentation_roster
+    from .researcher_identity import normalized_person_name
     facts = []
     for evidence in candidate.evidence:
         if countable_evidence(candidate, evidence):
             # Bound per work, not across independent primary works. Same names
             # on different works remain distinct source-scoped assertions.
-            facts.extend(source_authorship(evidence, limit=limit))
+            byline = source_authorship(evidence)
+            roster = presentation_roster(evidence)
+            if roster:
+                # Core contribution is explicit. A collective byline establishes
+                # neither an individual's employer nor a first-author ranking.
+                byline = [replace(fact, role="核心贡献者；集体署名：" + roster["team"],
+                                  source_url=roster["source_url"])
+                          if fact.name in roster["contributors"] else fact for fact in byline]
+            proof = presentation_proof(evidence)
+            if proof:
+                matches = [i for i, fact in enumerate(byline) if normalized_person_name(fact.name)
+                           == normalized_person_name(proof["author"])]
+                if len(matches) == 1:
+                    index = matches[0]
+                    fact = byline[index]
+                    if not fact.affiliations:
+                        byline[index] = replace(fact, affiliations=tuple(proof["institutions"]),
+                                                source_url=proof["source_url"])
+                    if limit and index >= limit and limit > 1:
+                        byline.insert(limit - 1, byline.pop(index))
+            facts.extend(byline[:limit])
     return facts
 
 
@@ -248,7 +306,38 @@ class _BylineHTML(HTMLParser):
 
 FRONT_END = re.compile(
     r'<(?:div|section)\b[^>]*class=["\'][^"\']*\bltx_abstract\b'
-    r'|<(?:span|strong|b|h[1-6]|p)\b[^>]*>\s*Abstract\s*[:.]?\s*</(?:span|strong|b|h[1-6]|p)>', re.I)
+    # arXiv puts <span class="ltx_text ltx_ref_title">Abstract</span>
+    # inside a navigation link *before* the article and its byline.
+    r'|<(?:span|strong|b|h[1-6]|p)\b(?![^>]*\b(?:ltx_ref_title|ltx_tocentry)\b)'
+    r'[^>]*>\s*Abstract\s*[:.]?\s*</(?:span|strong|b|h[1-6]|p)>', re.I)
+
+
+def abstract_boundary(html):
+    """The navigation tree may arrive before the article in a separate HTTP chunk."""
+    article = re.search(r'<article\b[^>]*\bltx_document\b[^>]*>', html, re.I)
+    if not article and re.search(r'<nav\b[^>]*\bltx_(?:TOC|page_navbar)\b', html, re.I):
+        return None
+    return FRONT_END.search(html, article.end() if article else 0)
+
+
+def report_title_page(header, expected_title):
+    """A standalone masthead immediately before the exact title, not citations."""
+    if not expected_title.strip():
+        return False
+    parser = _BylineHTML()
+    parser.feed(header)
+    documents = [n for n in parser.root.walk() if n.tag == "article" and "ltx_document" in n.classes]
+    if len(documents) != 1:
+        return False
+    blocks = []
+    for node in documents[0].walk():
+        if node.tag in {"section", "nav", "aside", "figure"} or node.classes & {"ltx_bibliography", "ltx_abstract"}:
+            break
+        if node.tag in {"p", "h1", "h2"} and node.text():
+            blocks.append(" ".join(node.text().split()).casefold())
+            if len(blocks) == 2:
+                break
+    return blocks == ["technical report", " ".join(expected_title.split()).casefold()]
 
 
 def numbered_byline(header, *, expected_title=""):
@@ -304,6 +393,39 @@ def numbered_byline(header, *, expected_title=""):
     return None
 
 
+def _numbered_creator(group, node):
+    """Inline superscripts, no anchors. Only resolve within this creator."""
+    def text(n):
+        if isinstance(n, str):
+            return n
+        if n.tag == "sup":
+            return "[" + re.sub(r"\s", "", n.text()) + "]"
+        if n.tag == "br":
+            return "\n"
+        if "ltx_contact_name" in n.classes:
+            return ""
+        return "".join(text(c) for c in n.children)
+
+    if not any(n.tag == "sup" for n in node.walk()):
+        return {}
+    definitions = {}
+    for aff in group.walk():
+        if not aff.classes & {"ltx_affiliation", "ltx_role_affiliation"}:
+            continue
+        for line in text(aff).splitlines():
+            for m in re.finditer(r"\[([1-9]\d?)\]([^\[\]]{2,180})(?=\[|$)", line):
+                definitions.setdefault(m[1], set()).add(_clean_affiliation(m[2]))
+    result = {}
+    for match in re.finditer(r"([^\[\]]+)\[(\d[\d,∗*†‡]*)\]", text(node)):
+        person = individual_name(match[1].strip(" ,;，\n"))
+        if not person:
+            continue
+        fields = [definitions.get(idx, set()) for idx in re.findall(r"\d+", match[2])]
+        if all(len(f) == 1 and "" not in f for f in fields):
+            result[person] = [next(iter(f)) for f in fields]
+    return result
+
+
 def parse_authorship_html(html, *, require_individual_affiliation=False):
     """Parse explicit author containers and affiliation refs, not page prose."""
     parser = _BylineHTML()
@@ -325,6 +447,7 @@ def parse_authorship_html(html, *, require_individual_affiliation=False):
         group = node.parent
         while group and not group.classes & {"ltx_author", "ltx_creator"}:
             group = group.parent
+        numbered = _numbered_creator(group, node) if group else {}
         # An isolated personname is still a byline, but not a license to use
         # all affiliations from the rest of the paper.
         parts = re.split(r"[,，;]", node.text(name=True))
@@ -347,18 +470,23 @@ def parse_authorship_html(html, *, require_individual_affiliation=False):
             if group:
                 author_nodes = [n for n in group.walk() if "ltx_personname" in n.classes]
                 own = [n for n in group.walk() if n.classes & {"ltx_affiliation", "ltx_role_affiliation"}]
+                if name in numbered:
+                    mapping[name] = numbered[name]
+                    continue
                 # A single comma-joined byline can explicitly share one
                 # affiliation. Separate name spans in a mixed group cannot.
                 shared = (len(own) == 1 and not re.search(r"\d", group.text())
                           and (len(author_nodes) == 1 or not require_individual_affiliation))
-                if len(author_nodes) == 1 and len(parts) == 1 or shared:
-                    values = [_clean_affiliation(n.text()) for n in own]
+                if ((len(author_nodes) == 1 and len(parts) == 1 or shared)
+                        and not any(s.tag == "sup" for n in own for s in n.walk())):
+                    values = [_clean_affiliation(part) for n in own for part in n.text().split("\u2003")]
                     mapping[name] = list(dict.fromkeys(v for v in values if v))
                 # Resolve numbered affiliations only when the name's own
                 # superscript explicitly links to the matching node ID.
                 refs = [n.attrs.get("href", "")[1:] for n in node.walk()
                         if n.tag == "a" and n.attrs.get("href", "").startswith("#")]
-                targets = [by_id[ref] for ref in refs if ref in by_id]
+                # A link somewhere in a combined span is not a link for every author.
+                targets = [by_id[ref] for ref in refs if len(parts) == 1 and ref in by_id]
                 values = [_clean_affiliation(target.text()) for target in targets
                           if target.classes & {"ltx_affiliation", "ltx_role_affiliation"}
                           or not require_individual_affiliation and _INSTITUTION.search(target.text())]
@@ -384,7 +512,7 @@ def parse_authorship_html(html, *, require_individual_affiliation=False):
     if re.search(r"(?:contributed equally|equal contribution|equal contributors)", header, re.I):
         for name in starred:
             roles[name] = "共同第一作者" + ("/通讯作者" if roles.get(name) == "通讯作者" else "")
-    if not names and not require_individual_affiliation and (end := FRONT_END.search(html)):
+    if not names and not require_individual_affiliation and (end := abstract_boundary(html)):
         fallback = numbered_byline(html[:end.start()])
         if fallback:
             return fallback

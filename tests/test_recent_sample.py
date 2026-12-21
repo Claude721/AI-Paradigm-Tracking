@@ -21,11 +21,12 @@ INDEX = "https://www.anthropic.com/research"
 
 class PublicationDateTests(unittest.TestCase):
     def parse(self, paper_date, *, featured="2026-10-13T12:00:00Z"):
-        paper = {"id": "2610.00001", "title": "Offline mechanism", "summary": "Facts", "authors": []}
+        paper = {"id": "2610.00001", "title": "Offline mechanism", "summary": "Facts", "authors": [],
+                 "submittedOnDailyAt": featured}
         if paper_date is not None:
             paper["publishedAt"] = paper_date
         with research_window(NOW, lookback_days=3):
-            return HuggingFacePapersSource(lookback_days=3)._parse([{"paper": paper, "publishedAt": featured}])
+            return HuggingFacePapersSource(lookback_days=3)._parse([{"paper": paper, "publishedAt": paper_date}])
 
     def test_recent_feature_does_not_make_old_paper_recent(self):
         self.assertEqual(self.parse("2026-10-09T12:00:00Z"), [])

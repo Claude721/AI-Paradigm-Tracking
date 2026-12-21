@@ -64,6 +64,23 @@ class FormalReportPaperHistoryTests(unittest.IsolatedAsyncioTestCase):
         value.mechanism = "训练索引键池化，用较早层的状态为后层预选稀疏块。"
         return self.store.attach_history([value])[0]
 
+    def test_history_contract_checks_delivery_against_earlier_snapshots_only(self):
+        from scripts.replay_agenda import historical_contract
+        from runtime_clock import research_window
+        with self.store._connect() as conn, research_window(REFERENCE, lookback_days=7):
+            # Archived delivery without a completed queue entry is detectable.
+            conn.execute("UPDATE report_deliveries SET delivery_key='first', delivered_at='2026-12-07'")
+            conn.execute("""INSERT INTO report_deliveries
+                (paradigm_key,report_signature,report_path,payload_json,delivered_at,report_kind,delivery_key)
+                SELECT paradigm_key,'old-edit','second.md',payload_json,'2026-12-10','update','second'
+                FROM report_deliveries WHERE delivery_key='first'""")
+            first, second = [historical_contract(conn, "missing", key, {}, {}, {})
+                             for key in ("first", "second")]
+            self.assertEqual(first["delivery_checks"]["first_delivery_allowed"], 1)
+            self.assertEqual(second["delivery_checks"]["no_new_event_blocked"], 1)
+            self.assertEqual(first["issues"], {"delivery_without_completed_route": 1})
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM report_deliveries").fetchone()[0], 2)
+
     def freshness(self, value, reference=REFERENCE):
         value.freshness_assessment = assess_candidate_freshness(value, reference_time=reference, window_days=7)
         return value.freshness_assessment
@@ -195,7 +212,9 @@ class FormalReportPaperHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.freshness(sibling)["decision"], "defer")
         ordinary = copy.deepcopy(self.previous)
         ordinary.mechanism += " 实验新增一个有证据的对照。"
-        self.assertEqual(self.store.prepare_report([ordinary]), [ordinary])  # existing ordinary update contract
+        self.assertEqual(self.store.prepare_report([ordinary]), [])
+        ordinary.evidence[0].metrics["upvotes"] = 3
+        self.assertEqual(self.store.prepare_report([ordinary]), [])
         ordinary.evidence[0].raw["origin_kind"] = "technical_report"
         self.assertFalse(mixed_report_route(ordinary))  # An arXiv report is not both sides of a merge.
-        self.assertEqual(self.store.prepare_report([ordinary]), [ordinary])
+        self.assertEqual(self.store.prepare_report([ordinary]), [])

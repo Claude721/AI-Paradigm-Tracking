@@ -118,6 +118,7 @@ class WeeklyPipelineTests(unittest.TestCase):
                 patch.object(config, "SMTP_USE_SSL", True),
                 patch("notifications.email_notifier.smtplib.SMTP_SSL") as smtp,
             ):
+                smtp.return_value.__enter__.return_value.send_message.return_value = {}
                 _send_sync(
                     report,
                     {
@@ -311,6 +312,7 @@ class WeeklyPipelineTests(unittest.TestCase):
                 patch.object(config, "SMTP_USE_SSL", True),
                 patch("notifications.email_notifier.smtplib.SMTP_SSL") as smtp,
             ):
+                smtp.return_value.__enter__.return_value.send_message.return_value = {}
                 _send_sync(report, dict(COMPLETED_RESEARCH), delivery_key="delivery-123")
 
             message = (

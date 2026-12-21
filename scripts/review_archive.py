@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import config
-from research_archive import ArchiveError, ArchiveStore, SCHEMA_VERSION, _no_symlinks, _read, restore_bundle
+from research_archive import ArchiveError, ArchiveStore, SCHEMA_VERSION, _no_symlinks, _read, read_mail_attachment, restore_bundle
 
 
 def _private_bytes(path, value):
@@ -73,6 +74,9 @@ async def mail_archive(directory, output):
     summary["capture_status_known"] = bool(files.get("capture-status.json", {}).get("runs"))
     from notifications.email_notifier import send_review_archive_email
     await send_review_archive_email(output, summary)
+    print(json.dumps({"archive_bytes": output.stat().st_size,
+                      "archive_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                      "smtp_accepted": True, **summary}, ensure_ascii=False))
     if summary["capture_errors"] or not summary["capture_status_known"]:
         raise ArchiveError("Available review data mailed, but capture errors or unknown capture status require inspection")
     return 0
@@ -91,7 +95,7 @@ def main(argv=None):
         if args.command == "mail":
             return asyncio.run(mail_archive(args.directory, args.output))
         if args.command == "unpack":
-            restore_bundle(args.input.read_bytes(), args.directory)
+            restore_bundle(read_mail_attachment(args.input), args.directory)
         else:
             store = ArchiveStore(args.directory)
             if args.command == "view":
@@ -99,7 +103,7 @@ def main(argv=None):
             elif args.command == "feedback-import":
                 store.import_feedback(_read(args.input))
             elif args.command == "merge":
-                store.merge(args.input.read_bytes())
+                store.merge(read_mail_attachment(args.input))
             else:
                 store.export(args.output)
         print("Local review archive operation completed; no research API or email invoked.")

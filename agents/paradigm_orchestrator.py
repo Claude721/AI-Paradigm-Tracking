@@ -18,6 +18,7 @@ import config
 from agents.sample_budget import SampleBudgetError
 from database.paradigm_store import EvidenceCheckpointResult, ParadigmStore
 from paradigms.analyzer import (
+    ELIGIBILITY_BATCH_CAP,
     ParadigmAnalyzer,
     ParadigmSynthesizer,
     ResearcherTrajectoryAnalyzer,
@@ -42,7 +43,7 @@ from paradigms.models import (
     primary_material_url,
     verified_organization_attribution,
 )
-from paradigms.publication import classify_publication
+from paradigms.publication import classify_publication, report_preview, mark_report_title_page
 from paradigms.scoring import is_reportable, score_candidate
 from paradigms.scheduler import ResearchLaneScheduler
 from paradigms.async_utils import gather_scoped
@@ -83,7 +84,9 @@ class ParadigmOrchestrator:
             stage_cache=self.store.campaigns,
             paper_author_gate=self.paper_author_gate,
         )
+        from sources.hn_paper_source import PaperStories
         self.enricher = EvidenceEnricher(budget_store=self.store.provider_budgets)
+        self.enricher.paper_stories = PaperStories()
         self.enricher.allow_partial_sources = True
         self.synthesizer = ParadigmSynthesizer(allow_partial_sources=True, paper_author_gate=self.paper_author_gate)
         self.trajectory = ResearcherTrajectoryAnalyzer(stage_cache=self.store.campaigns)
@@ -275,8 +278,18 @@ class ParadigmOrchestrator:
                 batch.origins = list(by_identity.values())
                 stats["event_recalled_origins"] = len(recalled)
                 if getattr(self, "paper_author_gate", None) and hasattr(self.store, "revisit_origins"):
+                    hints = set()
+                    stories = getattr(self.enricher, "paper_stories", None)
+                    if (stories and config.PARADIGM_RESEARCH_FOCUS_ENABLED
+                            and config.PARADIGM_RESEARCH_ORIGIN_LIMIT > 0):
+                        try:
+                            end = _execution_deadlines(started_monotonic)[0]
+                            hints = {"arxiv:" + work for work in await stories.index_works(end)}
+                        except (ValueError, TypeError, RuntimeError, TimeoutError) as exc:
+                            stats["history_link_index_error"] = type(exc).__name__
                     rotated = self.store.revisit_origins(set(by_identity), config.PARADIGM_RESEARCH_ORIGIN_LIMIT * 2,
-                        reference_time=research_now(), window_days=self.ordinary_discovery_lookback_days)
+                        reference_time=research_now(), window_days=self.ordinary_discovery_lookback_days,
+                        work_hints=hints)
                     batch.origins.extend(rotated)
                     stats["history_rotation_count"] = len(rotated)
         # 发现源的耗时不可预知，尤其冷启动会翻阅更长窗口。研究阶段的份额
@@ -502,6 +515,16 @@ class ParadigmOrchestrator:
                         stats["publication_date_resolution"] = {"status": "timed_out"}
                     except Exception as exc:
                         stats["publication_date_resolution"] = {"status": "failed", "error": type(exc).__name__}
+                    # Selection preceded date verification. Retain the actual
+                    # preview revision; never relabel a cached identity or focus
+                    # receipt as a judgment about the newly dated snapshot.
+                    from database.origin_state import source_signature
+                    for item in selected:
+                        row = getattr(self, "_review_rows", {}).get(item.fingerprint)
+                        if row and item.raw.get("publication_date_status") == "verified":
+                            observed = item.source_revision or source_signature(item)
+                            if row["revision"] != observed:
+                                row["post_date_revision"] = observed
                 stats["origin_selection"] = origin_selection_summary(batch.origins, selected)
                 stats["origin_selection"]["qualification"] = stats.get("origin_scope_qualification", {})
                 if "paper_author_selection" in stats:
@@ -525,10 +548,7 @@ class ParadigmOrchestrator:
             if rotated:
                 for saved in self.store.load_origin_snapshots(rotated):
                     item = rotated[saved.fingerprint]
-                    if saved.source_revision == item.raw["rotation_revision"]:
-                        for name in ("research_focus", "work_search_checkpoint"):
-                            if name in item.raw:
-                                saved.raw[name] = item.raw[name]
+                    if _restore_rotation_selection(saved, item):
                         origins.append(saved)
             if getattr(self, "_review_rows", None):
                 self.store.checkpoint_work_reviews(self.campaign.campaign_id, research_now(), self._review_rows)
@@ -606,6 +626,9 @@ class ParadigmOrchestrator:
             candidate_keys=new_candidate_keys, stats=stats,
         )
         stats["research_service"] = service["research_service"]
+        direction_reviews = stats["research_service"].get("direction_reviews", {})
+        stats["direction_review_pending_count"] = sum(direction_reviews.get(s, 0) for s in (
+            "focus_pending", "identity_pending", "source_changed", "execution_failed", "budget_deferred"))
         if service.get("dependency_origin_count"):
             added = service["dependency_origin_count"]
             stats["planned_analysis_count"] += added
@@ -1151,6 +1174,7 @@ class ParadigmOrchestrator:
         )
         stats["research_incomplete"] = bool(
             stats["evidence_checkpoint_rejected_count"]
+            or stats["direction_review_pending_count"]
             or stats["analysis_deferred_count"]
             or stats["candidate_deferred_count"]
             or stats["candidate_research_incomplete_count"]
@@ -1163,6 +1187,7 @@ class ParadigmOrchestrator:
         stats["run_incomplete"] = stats["research_incomplete"]
         stats["pending_work_count"] = (
             stats["evidence_checkpoint_rejected_count"]
+            + stats["direction_review_pending_count"]
             + stats["analysis_deferred_count"]
             + stats["candidate_deferred_count"]
             + stats["candidate_research_incomplete_count"]
@@ -1173,6 +1198,7 @@ class ParadigmOrchestrator:
         )
         stats["run_budget_exhausted"] = bool(
             stats["analysis_budget_deferred_count"]
+            or direction_reviews.get("budget_deferred")
             or stats["candidate_budget_deferred_count"]
             or stats["refresh_budget_deferred_count"]
         )
@@ -1303,16 +1329,25 @@ class ParadigmOrchestrator:
                             ordinary_days=self.ordinary_discovery_lookback_days,
                             include_recent_arxiv_revisions=bool(gate))
         from paradigms.research_agenda import Agenda, stretch
+        # Recheck legacy labels before the preview can exclude an actual
+        # report. Query membership alone must not buy report treatment.
+        for item in origins:
+            if item.raw.get("origin_kind") == "technical_report" and not report_preview(item):
+                _revalidate_legacy_technical_report(item)
         agenda = Agenda(origins, options=pool_options, store=getattr(self, "store", None), supporting=supporting)
         checked = []
         if gate:
+            if config.PARADIGM_RESEARCH_FOCUS_ENABLED and limit > 0:
+                stories = getattr(getattr(self, "enricher", None), "paper_stories", None)
+                await agenda.prepare_paper_links(stories, deadline)
             pool, stats["paper_author_selection"] = await self._paper_review_scope(
-                agenda.rank(agenda.order), deadline, phase="selection", identity_plan=agenda.identity_plan)
+                agenda.rank(agenda.order), deadline, phase="selection", identity_plan=agenda.identity_plan,
+                supplement_plan=agenda.supplement_plan)
             agenda.budget.update(identity_requests=gate.requests, identity_run_limit=gate.request_limit)
             agenda.record_identities(gate)
             pool = agenda.rank(pool, verified=True)
         else:
-            pool = agenda.order
+            pool = [i for i in agenda.order if agenda.rows[i.fingerprint]["outcome"] != "already_screened"]
         focused = bool(gate and config.PARADIGM_RESEARCH_FOCUS_ENABLED)
         if focused:
             from paradigms.research_focus import select
@@ -1320,17 +1355,26 @@ class ParadigmOrchestrator:
             # measured-comparison leads can still fill unused slots.
             queries = agenda.opportunities(pool, limit)
             query_keys = {i.fingerprint for i in queries}
-            # Never discard a current, already fetched lead just because
-            # external query slots ran out. Local checks buy no searches.
-            checked = [i for i in pool if i.fingerprint in query_keys
-                       or "current_event" in agenda.rows[i.fingerprint]["reasons"]]
+            # Network rank cannot predict work-bound support already in the
+            # batch (e.g. a linked repository or a post quoting a full title).
+            # query_keys gates only the providers, never the local evidence.
+            checked = pool
             approved = await select(checked, supporting, enricher=self.enricher,
-                analyzer=self.analyzer, deadline=deadline, stats=stats, query_keys=query_keys)
+                analyzer=self.analyzer, deadline=deadline, stats=stats, query_keys=query_keys,
+                sampled_terms=agenda.cohorts)
+            refresh = getattr(gate, "refresh_report_headers", None)
+            if callable(refresh):
+                before = gate.requests
+                await refresh(approved, deadline)
+                for item in approved:
+                    agenda.record_report_header(item, gate.result(item))
+                agenda.budget.update(identity_requests=gate.requests, header_backfill_requests=gate.requests-before)
             approved_keys = {i.fingerprint for i in approved}
             leads = [i for i in pool if i.fingerprint not in approved_keys
                      and "comparison_lead" in agenda.rows[i.fingerprint]["reasons"]]
             leads = stretch(leads, limit, agenda.investigate)
-            agenda.budget.update(local_only=len(checked) - len(queries), comparison_probes=len(leads))
+            agenda.budget.update(local_only=len(checked) - len(queries),
+                                 local_positive=len(approved_keys - query_keys), comparison_probes=len(leads))
             pool = agenda.research_order([*approved, *leads])
         elif not gate:
             # Only the local legacy comparison harness omits identity checks.
@@ -1340,10 +1384,11 @@ class ParadigmOrchestrator:
         decisions = {}
         prefetch = getattr(self.analyzer, "prefetch_origin_eligibility", None)
         can_screen = getattr(self.analyzer, "enable_batch_prefilter", False) and callable(prefetch)
-        # Grow the cheap screening share with qualified pressure only. Keep
-        # at least 80% of remaining time for extraction, deep work and delivery.
-        pressure = min(2, max(1, len(pool) / (2 * limit))) if focused else 1
-        screening_deadline = time.monotonic() + min(120, max(_remaining_seconds(deadline) / 10, 0)) * pressure
+        # Allocate by actual batches; reserve at least 70% for downstream.
+        size = min(ELIGIBILITY_BATCH_CAP, max(config.PARADIGM_ORIGIN_PREFILTER_BATCH_SIZE, 1))
+        batches = (len(pool) + size - 1) // size
+        allowance = max(120, batches * 50) if focused else 120
+        screening_deadline = time.monotonic() + min(allowance, max(_remaining_seconds(deadline), 0) * .30)
         ordinary = [copy.deepcopy(item) for item in pool if _should_prefilter_origin(item)
                     or config.PARADIGM_RESEARCH_FOCUS_ENABLED]
         for item in ordinary:
@@ -1351,7 +1396,6 @@ class ParadigmOrchestrator:
             # cache identities onto discovery records or bypass CAS protection.
             item.source_revision = item.source_revision or source_signature(item)
         if can_screen:
-            size = max(config.PARADIGM_ORIGIN_PREFILTER_BATCH_SIZE, 1)
             for offset in range(0, len(ordinary), size):
                 remaining = min(_remaining_seconds(deadline), screening_deadline - time.monotonic())
                 if remaining <= 0:
@@ -1367,14 +1411,14 @@ class ParadigmOrchestrator:
                 except Exception as exc:
                     run_audit.event("origin_scope_qualification", "deferred", type(exc).__name__)
                     continue
-        # An announcement/README is a preview, not the declared report.
+        # An announcement/README or arXiv abstract is not the declared report.
         # A negative answer from the preview cannot close that report's Rubric.
-        eligible = [item for item in pool if item.raw.get("required_report_document")
+        eligible = [item for item in pool if report_preview(item)
                     or decisions.get(item.fingerprint, ("", ""))[0] != "screen_out"]
         stats["origin_qualification_exclusions"] = [
             {"fingerprint": item.fingerprint, "url": item.url, "title": item.title,
              "reason": decisions[item.fingerprint][1]}
-            for item in pool if not item.raw.get("required_report_document")
+            for item in pool if not report_preview(item)
             and decisions.get(item.fingerprint, ("", ""))[0] == "screen_out"
         ]
         # Formal reports use their own mechanism index. A failed qualification
@@ -1400,9 +1444,14 @@ class ParadigmOrchestrator:
             # qualification inputs. Do not multiply paid requests by breadth.
             selected = await select(selected, supporting, enricher=self.enricher,
                 analyzer=self.analyzer, deadline=deadline, stats=stats)
+        elif not gate and len(selected) < limit:
+            # The ungated ledger also counts reused source receipts. Fill only
+            # spare positions after all actionable inputs have had their turn.
+            reused = [i for i in agenda.order if agenda.rows[i.fingerprint]["outcome"] == "already_screened"]
+            selected.extend(bounded_origins(reused, limit=limit - len(selected), **pool_options))
         selected_keys = {item.fingerprint for item in selected}
         if gate:
-            agenda.finish([*checked, *pool], decisions, selected, stats)
+            agenda.finish(checked if focused else pool, decisions, selected, stats)
             self._review_rows = agenda.rows
         pool_keys = {item.fingerprint for item in [*checked, *pool]}
         stats["formal_report_selection"] = [
@@ -1413,12 +1462,12 @@ class ParadigmOrchestrator:
                         "not_selected"),
              "preview_decision": decisions.get(item.fingerprint, ("", ""))[0],
              "reason": item.raw.get("research_focus", {}).get("reason", "")}
-            for item in origins if item.raw.get("required_report_document")
+            for item in origins if report_preview(item)
         ]
         stats["origin_scope_qualification"] = {"pool": len(pool), "answered": len(decisions),
             "screened_out": len(stats["origin_qualification_exclusions"]),
             "report_preview_screen_out_retained": sum(
-                bool(item.raw.get("required_report_document"))
+                report_preview(item)
                 and decisions.get(item.fingerprint, ("", ""))[0] == "screen_out" for item in pool),
             "unknown": len(ordinary) - len(decisions), "enabled": bool(can_screen)}
         return selected
@@ -1457,7 +1506,11 @@ class ParadigmOrchestrator:
         if gate and candidates:
             inputs = [item for candidate in candidates for item in gate.review_inputs(candidate)
                       if item.evidence_type in ORIGIN_EVIDENCE_TYPES]
-            _, audit = await self._paper_review_scope(inputs, deadline, phase="deep" if persist else "refresh")
+            # Old pending/refresh dependencies have passed a previous research
+            # screen. Recheck unserved identities, using only the remaining
+            # request reserve and never buying the same fallback twice.
+            _, audit = await self._paper_review_scope(inputs, deadline, phase="deep" if persist else "refresh",
+                                                      supplement_plan=list)
             healthy = []
             for candidate in candidates:
                 (healthy if gate.route_ready(candidate) else identity_deferred).append(candidate)
@@ -1468,11 +1521,22 @@ class ParadigmOrchestrator:
                     stats.setdefault("paper_author_deferred_routes", []).extend(item.key for item in identity_deferred)
         if not config.PARADIGM_RESEARCH_FOCUS_ENABLED or not candidates:
             return candidates, identity_deferred, []
+        from paradigms.evidence_association import countable_evidence
         from paradigms.research_focus import assess_candidates, admitted, receipt_current
-        origins = {item.fingerprint: copy.deepcopy(item) for candidate in candidates
-            for item in (gate.model_inputs(candidate) if gate else candidate.evidence)
-            if item.evidence_type in ORIGIN_EVIDENCE_TYPES
-            and (not receipt_current(item) or item.raw["research_focus"].get("decision") != "research")}
+        origins = {}
+        active = []
+        for candidate in candidates:
+            inputs = gate.model_inputs(candidate) if gate else candidate.evidence
+            usable = [item for item in inputs if item.evidence_type in ORIGIN_EVIDENCE_TYPES
+                      and countable_evidence(candidate, item)]
+            if not usable:
+                identity_deferred.append(candidate)
+                continue
+            active.append(candidate)
+            for item in usable:
+                if not receipt_current(item) or item.raw["research_focus"].get("decision") != "research":
+                    origins[item.fingerprint] = copy.deepcopy(item)
+        candidates = active
         if origins:
             prefetch = getattr(self.analyzer, "prefetch_origin_eligibility", None)
             from paradigms.research_focus import comparison_lead
@@ -1494,8 +1558,10 @@ class ParadigmOrchestrator:
             if gate:
                 for item in progress:
                     gate.project(item)
+            census = stats.get("work_census") or stats.get("origin_selection", {}).get("work_census", {})
             outcomes = await assess_candidates(progress, supporting, enricher=self.enricher,
-                analyzer=self.analyzer, deadline=deadline, stats=focus_stats)
+                analyzer=self.analyzer, deadline=deadline, stats=focus_stats,
+                sampled_terms=census.get("sampled_paper_terms") if gate else None)
             stats.setdefault("research_focus_rechecks", []).append(focus_stats["research_focus"])
         else:
             return candidates, identity_deferred, []
@@ -1526,6 +1592,53 @@ class ParadigmOrchestrator:
                 failed.append(candidate)
                 run_audit.event("research_focus_checkpoint", "failed", candidate.key + ": " + type(exc).__name__)
         return kept, watched, failed
+
+    async def _review_early_direction(self, plan, supporting, deadline, stats, history_index):
+        """Recheck both bylines and this window's opportunity before a joint SUB screen."""
+        from database.direction_review import finish, load_materials, save_receipt
+        from paradigms.research_focus import receipt_current, select
+
+        async def review():
+            papers = load_materials(self.store, plan)
+            if not papers:
+                return None, "source_changed"
+            if getattr(self, "paper_author_gate", None):
+                admitted, audit = await self._paper_review_scope(
+                    papers, deadline, phase="direction", supplement_plan=list)
+                if len(admitted) != len(papers):
+                    stats.setdefault("paper_author_rechecks", []).append(audit)
+                    return None, "identity_pending"
+            if config.PARADIGM_RESEARCH_FOCUS_ENABLED and not any(
+                    receipt_current(p) and p.raw["research_focus"].get("decision") == "research"
+                    for p in papers):
+                # Old papers can supply comparisons, never a new opportunity
+                # by themselves. Use local signals without expanding query quotas.
+                selected = await select(papers, supporting, enricher=self.enricher,
+                    analyzer=self.analyzer, deadline=deadline, stats={}, query_keys=set())
+                if not selected:
+                    return None, ("opportunity_watch" if all(receipt_current(p) for p in papers)
+                                  else "focus_pending")
+            candidate, result = await self.analyzer.review_direction(papers, plan["check"])
+            return finish(self.store, plan, candidate, result, history_index)
+
+        try:
+            candidate, status = await asyncio.wait_for(review(), timeout=_remaining_seconds(deadline))
+        except asyncio.TimeoutError:
+            candidate, status = None, "budget_deferred"
+        except SampleBudgetError:
+            with self.store.transaction():
+                save_receipt(self.store, plan, status="budget_deferred")
+            raise
+        except (sqlite3.DatabaseError, OSError):
+            raise
+        except Exception as exc:
+            run_audit.event("direction_review", "deferred", type(exc).__name__)
+            candidate, status = None, "execution_failed"
+        if status in {"identity_pending", "opportunity_watch", "focus_pending",
+                      "budget_deferred", "execution_failed", "source_changed"}:
+            with self.store.transaction():
+                save_receipt(self.store, plan, status=status, visited=True)
+        return candidate, status
 
     async def _service_research_lanes(
         self, origins: list, supporting: list, deadline: float,
@@ -1595,8 +1708,23 @@ class ParadigmOrchestrator:
                 historical = self.store.load_candidate_snapshots(self.store.campaigns.pending_keys(frozen.campaign_id, "refresh"))
                 recall_stats = frozen.stats.get("history_recall", {"scope_reused": True})
             else:
+                # Selection only saw this week's pool. Check the remaining
+                # native item budget against archived work IDs before limiting
+                # background polling. Preserve the old snapshot for the diff.
+                linked = set()
+                stories = getattr(self.enricher, "paper_stories", None)
+                if history and stories and config.PARADIGM_RESEARCH_FOCUS_ENABLED:
+                    try:
+                        linked, stats["history_paper_links"] = await stories.recall_history(
+                            history, deadline, gate=getattr(self, "paper_author_gate", None))
+                    except (sqlite3.DatabaseError, OSError):
+                        raise
+                    except Exception as exc:
+                        stats["history_paper_links"] = {"failed": type(exc).__name__}
                 historical, recall_stats = history_recall_plan(history, supporting,
-                    limit=config.PARADIGM_RESEARCH_REFRESH_LIMIT, reference_time=now, window_days=window)
+                    limit=config.PARADIGM_RESEARCH_REFRESH_LIMIT, reference_time=now, window_days=window,
+                    verified_event_keys=linked)
+                recall_stats["new_paper_share_routes"] = len(linked)
             stats["history_recall"] = recall_stats
             recalled_pending = [item for item in historical if item.status == "pending_deep"]
             historical_pending_keys = {item.key for item in recalled_pending}
@@ -1706,6 +1834,8 @@ class ParadigmOrchestrator:
                 deep_budget.pop(key, None)
                 deep_failed.pop(key, None)
                 deep_blocked.pop(key, None)
+                focus_watched.pop(key, None)
+                focus_failures.discard(key)
                 refreshed.pop(key, None)
                 unchanged.pop(key, None)
                 refresh_failed.pop(key, None)
@@ -1720,8 +1850,39 @@ class ParadigmOrchestrator:
         # Per-visit timeouts alone let many small origin visits spend the
         # entire tail. Lend it back to discovery only when no deep job can run.
         reserve_turns = 0
+        direction_queue = None
+        direction_counts = Counter()
+        can_review = (getattr(self, "delivery_contract_version", None) == 5 and campaign_key
+                      and isinstance(self.analyzer, ParadigmAnalyzer))
+        checked_pairs = set()
+
+        async def visit_direction(plan, stop):
+            checked_pairs.add(plan["signature"])
+            candidate, status = await self._review_early_direction(
+                plan, supporting, stop, stats, history_index)
+            direction_counts[status] += 1
+            if candidate is not None:
+                candidate_keys.add(candidate.key)
+                queue_committed({candidate.key})
+
+        # Heavy discovery can exhaust every week. Give one already available
+        # comparison a bounded turn outside the protected deep time. Rebuild
+        # the rest after discovery, including this week's new observations.
+        if can_review and active_lanes() and deadline != float("inf") and deadline - monotonic() > reserve:
+            from database.direction_review import plan_reviews
+            for plan in plan_reviews(self.store, self.campaign, self.analyzer, single=True):
+                start = monotonic()
+                await visit_direction(plan, start + max(0, deadline - reserve - start) / 4)
         while True:
             active = active_lanes()
+            if can_review and (not active or monotonic() >= deadline) and direction_queue is None:
+                from database.direction_review import plan_reviews
+                direction_queue = deque(plan_reviews(self.store, self.campaign, self.analyzer,
+                                                     skip_signatures=checked_pairs))
+            if direction_queue and not active and monotonic() < deadline:
+                stop = deadline - min(reserve, (deadline - monotonic()) / 2)
+                await visit_direction(direction_queue.popleft(), stop)
+                continue
             protect = (getattr(self, "delivery_contract_version", None) == 5
                        and reserve > 0 and deadline != float("inf")
                        and any(origin_queues.values()) and any(deep_queues.values()))
@@ -1748,7 +1909,11 @@ class ParadigmOrchestrator:
                 if getattr(self, "paper_author_gate", None):
                     check_size = max(config.PARADIGM_ANALYSIS_BATCH_SIZE, config.PARADIGM_ORIGIN_PREFILTER_BATCH_SIZE * 2)
                     pending = list(islice(origin_queues[lane], check_size))
-                    _, author_audit = await self._paper_review_scope(pending, visit_deadline, phase="origin_visit")
+                    # Revised dependencies can reach this queue without ever
+                    # being in the initial agenda. Give them the same bounded
+                    # byline fallbacks as a deep/refresh visit, before removal.
+                    _, author_audit = await self._paper_review_scope(
+                        pending, visit_deadline, phase="origin_visit", supplement_plan=list)
                     if author_audit["deferred"]:
                         denied = {row["fingerprint"] for row in author_audit["deferred"]}
                         origin_queues[lane] = deque(item for item in origin_queues[lane] if item.fingerprint not in denied)
@@ -2053,6 +2218,24 @@ class ParadigmOrchestrator:
                 deep_budget[key] = snapshot
         refresh_budget.extend(item for item in refresh_queue if item.key in refresh_keys)
         service = scheduler.snapshot()
+        if direction_queue is not None:
+            if direction_queue:
+                from database.direction_review import save_receipt
+                with self.store.transaction():
+                    for plan in direction_queue:
+                        save_receipt(self.store, plan, status="budget_deferred")
+                direction_counts["budget_deferred"] += len(direction_queue)
+            service["direction_reviews"] = dict(direction_counts)
+        author_holds = set(stats.get("paper_author_deferred_routes", ()))
+        service["deep_deferrals"] = {
+            **{key: "source_revision_pending" for key in deep_blocked},
+            **{key: "identity_pending" if key in author_holds else "opportunity_watch"
+               for key in focus_watched},
+            **{key: "focus_failed" for key in focus_failures},
+            **{key: "execution_failed" for key in deep_failed},
+            **{key: "budget_deferred" for key in deep_budget},
+            **{item.key: "safety_deferred" for item in safety_deep},
+        }
         service["protected_deep_turns"] = reserve_turns
         service["post_first_visit_seconds"] = post_phase_seconds
         # Temporary partial-visit placeholders are not final origin verdicts.
@@ -2163,6 +2346,16 @@ class ParadigmOrchestrator:
         if getattr(self.analyzer, "enable_batch_prefilter", False) and all(_should_prefilter_origin(item) for item in origins):
             batch_size = config.PARADIGM_ORIGIN_PREFILTER_BATCH_SIZE
 
+        def record_judgments(values):
+            campaign = getattr(self, "campaign", None)
+            if not campaign or not values:
+                return
+            from paradigms.mechanism_history import save_screening
+            with self.store._connect() as conn:
+                for value in values:
+                    save_screening(conn, campaign.campaign_id, value,
+                                   getattr(history_index, "mechanism_history", None))
+
         def committed_mechanisms(item):
             pairs = set()
             receipts = item.raw.get("technical_report_committed_candidates", {})
@@ -2188,6 +2381,7 @@ class ParadigmOrchestrator:
                 candidates = self.store.attach_history(candidates, history_index=history_index) if history_index is not None else self.store.attach_history(candidates)
                 if mechanism_key:
                     item.raw.setdefault("technical_report_committed_candidates", {})[mechanism_key] = [candidate.key for candidate in candidates]
+                record_judgments(values)
                 _commit_origin_analysis_checkpoint(self.store, candidates, [], [item])
             candidate_keys.update(candidate.key for candidate in candidates)
             if history_index is not None:
@@ -2272,6 +2466,7 @@ class ParadigmOrchestrator:
                         candidates = self.store.attach_history(
                             candidates, history_index=history_index
                         )
+                    record_judgments(returned)
                     _commit_origin_analysis_checkpoint(
                         self.store, candidates,
                         [] if partial else [item], [item] if partial else [],
@@ -2945,6 +3140,20 @@ def _origin_analysis_priority(evidence) -> tuple[int, int, int, int, int, str]:
     )
 
 
+def _restore_rotation_selection(saved, item):
+    """Transfer this week's selection only onto the same pending snapshot."""
+    if (saved.fingerprint != item.fingerprint or not saved.source_revision
+            or saved.source_revision != item.raw.get("rotation_revision")
+            or saved.raw.get("arxiv_id") != item.raw.get("arxiv_id")):
+        return False
+    for name in ("research_focus", "work_search_checkpoint"):
+        if name in item.raw:
+            saved.raw[name] = item.raw[name]
+    if item.raw.get("origin_classification_reason") == "explicit_document_metadata:arxiv_title_page":
+        mark_report_title_page(saved)
+    return True
+
+
 def _revalidate_legacy_technical_report(evidence) -> bool:
     """Downgrade only legacy report flags that lack the current provenance.
 
@@ -2958,13 +3167,7 @@ def _revalidate_legacy_technical_report(evidence) -> bool:
     raw = evidence.raw
     if raw.get("origin_kind") != "technical_report":
         return False
-    reason = str(raw.get("origin_classification_reason", ""))
-    trusted_prefixes = (
-        "explicit_document_metadata:",
-        "official_document_with_system_scope",
-        "inferred_system_scope_report",
-    )
-    if reason.startswith(trusted_prefixes):
+    if report_preview(evidence):
         return False
     metadata = " ".join(
         str(raw.get(key, ""))

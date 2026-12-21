@@ -134,6 +134,44 @@ class AgendaBudget(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["work_census"]["allocation"]["overflow"], 0)
         self.assertNotIn("screen_out", stats["work_census"]["outcomes"])
 
+    async def test_full_local_pass_needs_no_event_hint_or_provider_slot(self):
+        from paradigms.models import EvidenceType
+        from scripts.replay_agenda import selection_contract
+        items = [comparison(n, known=False) for n in range(11, 20)]
+        for item in items:
+            item.summary = "A decoder with separate memory for each modality."
+            item.title = "Multimodal memory under sparse attention " + item.identifiers["arxiv"][-3:]
+        supporting = []
+        for n, item in enumerate(items):
+            post = mention("Code for " + item.title)
+            post.evidence_type = EvidenceType.IMPLEMENTATION
+            post.url = f"https://github.com/ExampleLab/memory{n}"
+            post.metrics = {"stars": 500}
+            post.source = "official-repository-release"
+            post.raw.update(relationship="official_release_repository", independence="publisher")
+            if n in (0, 1, 2):
+                post.summary = "This repository brings together research papers and technical reports."
+            supporting.append(post)
+        proc = focus_process()
+        gate = proc.paper_author_gate = PaperAuthorGate(request_limit=0)
+        proc.enricher.preflight_community = AsyncMock()
+        stats = {}
+        chosen = await proc._select_origin_scope(items, time.monotonic()+10, stats, supporting=supporting)
+        self.assertEqual({i.fingerprint for i in chosen}, {i.fingerprint for i in items[3:]})
+        self.assertEqual(proc.enricher.preflight_community.await_count, 2)
+        self.assertEqual(stats["research_focus"]["input_count"], 9)
+        self.assertGreaterEqual(stats["work_census"]["allocation"]["local_positive"], 4)
+        for item in items[:3]:
+            row = proc._review_rows[item.fingerprint]
+            if not row.get("query_planned"):
+                self.assertEqual(row["outcome"], "opportunity_wait")
+        rendered = {i.fingerprint: n for n,i in enumerate(chosen, 1)}
+        check = lambda: selection_contract(items, proc._review_rows, rendered, gate, stats)["issues"]
+        self.assertFalse(check())
+        rendered.pop(chosen[0].fingerprint)
+        rendered[items[0].fingerprint] = 1
+        self.assertEqual(check(), {"unqualified_prompt": 1, "missing_positive_prompt": 1})
+
     async def test_strong_queue_crosses_second_window_but_429_stops_new_http(self):
         items = [origin(n) for n in range(1, 115)]
         for item in items:
@@ -147,6 +185,26 @@ class AgendaBudget(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gate.requests, 1 if status == 429 else len(items))
             self.assertEqual(agenda.budget["identity_top_wait"], len(items)-gate.requests)
             self.assertFalse(any(gate.admits(i) for i in items))
+
+    def test_elastic_overflow_cannot_spend_the_investigation_reserve(self):
+        from paradigms.paper_author_gate import IDENTITY_BASE
+        hot = [origin(i) for i in range(1, 130)]
+        for item in hot:
+            item.raw["event_recall_key"] = "recent"
+        peers = [comparison(i) for i in range(200, 270)]
+        for item in peers:
+            item.raw["priority_researcher_match"] = True
+        report, legacy = origin(300), origin(301)
+        report.raw.update(origin_kind="technical_report",
+                          origin_classification_reason="explicit_document_metadata:technical_report")
+        legacy.raw.update(origin_kind="technical_report", query_group="technical_reports")
+        records = [*hot, *peers, report, legacy]
+        agenda = Agenda(records, options=self.options)
+        planned = agenda.identity_plan(records)
+        self.assertEqual(planned, [*hot, *peers[:IDENTITY_BASE], report])
+        self.assertEqual(agenda.budget["identity_reserved_investigations"], IDENTITY_BASE)
+        self.assertEqual(agenda.supplement_plan([report]), [report])
+        self.assertFalse(any(i.raw.get("research_focus") for i in planned))
 
     async def test_v5_frozen_rank_survives_storage_and_reserve_protects_deep(self):
         from tests import test_v0_delivery as fixture

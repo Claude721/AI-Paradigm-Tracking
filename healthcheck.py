@@ -505,9 +505,9 @@ def _execution_budget_check() -> Check:
             "missing" if in_github_actions else "warning",
             (
                 "GitHub Actions 不允许禁用软预算；否则任务可能在保存状态、"
-                "发送失败提醒前被 90 分钟 job 硬取消"
+                "发送失败提醒前被 研究步骤的时间上限中断"
                 if in_github_actions
-                else "软预算已禁用；本地可用，但 90 分钟 GitHub job 可能被硬取消"
+                else "软预算已禁用；本地可用，但 GitHub 研究步骤可能被硬取消"
             ),
         )
     report_budget = config.PARADIGM_REPORT_TIMEOUT_SECONDS
@@ -535,7 +535,7 @@ def _execution_budget_check() -> Check:
         f"普通论文资格预筛 {'开' if config.PARADIGM_ORIGIN_PREFILTER_ENABLED else '关'}；"
         f"报告机制分片 {config.PARADIGM_TECHNICAL_REPORT_MECHANISM_SLICE}；"
         + (
-            "为 90 分钟 Actions 的安装、测试、邮件和 artifact 保留约 10 分钟"
+            "研究和报告共用 80 分钟软预算，任务上限 120 分钟，另留时间用于邮件和状态上传"
             if status == "ready"
             else "总预算或单请求配置过大，可能来不及发送邮件和保存 artifact"
         ),

@@ -5,7 +5,7 @@
 ## 默认行为与边界
 
 - `RESEARCH_ARCHIVE_ENABLED=true` 默认开启；`.private/research_archive/` 收集审阅 JSON。可显式设为 false 暂停留存；不删除已有数据。`RESEARCH_ARCHIVE_DIR` 仅本地可换成专用私人目录；正式 Workflow 固定为该私有路径。
-- 正式 Workflow 在研究后独立执行 `mail_reviews`：打包本 run/attempt 的审阅数据，使用已有 SMTP 配置和 **现有 `SMTP_TO` 全部收件人**，发一封 `[研究数据留存]` 邮件。附件名为 `research-reviews-<run_id>-<attempt>.zip`，内部只有 `review-archive.json`。这是数据副本，不是阶段性研究报告，不代表研究或正式交付成功。
+- 正式 Workflow 在研究后独立执行 `mail_reviews`：打包本 run/attempt 的审阅数据，使用已有 SMTP 配置和 **现有 `SMTP_TO` 全部收件人**，发送 `[研究数据留存]` 邮件，超出单件上限时每个分片各发一封。附件名为 `research-reviews-<run_id>-<attempt>.zip`，内部只有 `review-archive.json`。这是数据副本，不是阶段性研究报告，不代表研究或正式交付成功。
 - 研究/报告/SMTP 普通失败时，后置步骤仍尝试发送已捕获数据。独立数据邮件失败在 Workflow 中告警，并在 Job Summary 标明“本轮数据留存未完成”，不把已交付周报翻成整轮失败，不回滚健康研究、正式报告签名或已发邮件，也不触发额外模型补跑。正式报告必需邮件失败仍使交付失败。预算自动续跑若已由用户开启，还须本轮数据留存步骤成功；默认仍关闭。
 - Smoke、逐入口检查与独立单路线工作流不发送数据附件。本地正常运行只收集 JSON，不自动额外发送数据邮件；`mail` 是显式发信命令，未获授权不要执行真实发送。
 - 旧 `RESEARCH_ARCHIVE_KEY`、`archive_initialize`、`archive_feedback` 不再使用，不必新增；若先前创建过归档 Secret，可在 GitHub 手动删除。模型 MAIN/SUB 两套 Key 不受影响。
@@ -39,7 +39,7 @@ capture-status.json           留存错误/运行身份；无材料正文或 Key
 
 ## 电脑上累计保存与人工修改
 
-把邮件附件保存到私人目录，例如项目的 `.private/inbox/`。在项目根目录运行，用真实文件名替换示例：
+把邮件附件保存到私人目录，例如项目的 `.private/inbox/`。若收到 `.zip.<sha256>.part001ofNNN` 形式的分片，保留原始文件名并将同一组全部下载到同一目录。把下方 `merge --input` 的路径换成任一分片即可。合并前会检查分片是否齐全、重组后的 SHA-256 是否匹配，再读取 ZIP。在项目根目录运行，用真实文件名替换示例：
 
 ```bash
 python scripts/review_archive.py --directory .private/review-master merge --input .private/inbox/research-reviews-123-1.zip
@@ -97,7 +97,7 @@ python scripts/review_archive.py --directory .private/review-master pack --outpu
 python scripts/review_archive.py mail --output .private/mail/research-reviews.zip
 ```
 
-使用现有 `SMTP_*`/`EMAIL_PUSH_ENABLED` 配置，所有现有收件人必须被 SMTP 接受，否则不标记成功。ZIP 大小受现有 `EMAIL_MAX_ATTACHMENT_BYTES` 限制，超限明确失败、不截断正文、不偷偷遗漏样本，也不改用 GitHub 上传。独立数据邮件失败不撤销已经完成的正式报告交付。
+使用现有 `SMTP_*`/`EMAIL_PUSH_ENABLED` 配置，所有现有收件人必须被 SMTP 接受，否则不标记成功。`EMAIL_MAX_ATTACHMENT_BYTES` 限制每个附件，最多 999 个分片。原始 JSON 上限 512 MiB。缺片、校验失败或超过硬上限时不能作为完整档案导入，保留原文件以便排查。独立数据邮件失败不撤销已经完成的正式报告交付。
 
 只有 Runner 收到 SMTP 接受回执，仍不能保证收件箱最终入箱，请检查垃圾箱/附件并尽快下载备份。Runner 硬取消、总超时、SMTP 拒收/附件超限、机器故障可能导致本轮数据未寄出；该方案没有第二个云端备份通道，Runner 销毁后无法恢复尚未寄出的新内容。不要为了补发丢失附件盲目重跑付费研究。旧批次数据在收到并保存的邮件/本地 master 中继续保留。
 

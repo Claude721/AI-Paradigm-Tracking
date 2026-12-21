@@ -20,6 +20,11 @@ _observation_time: ContextVar[datetime | None] = ContextVar("observation_time", 
 _research_days: ContextVar[int | None] = ContextVar("research_days", default=None)
 
 
+def frozen_reference() -> datetime | None:
+    """A stable cache namespace; don't use a moving wall clock as a request key."""
+    return _research_time.get()
+
+
 def research_now(reference_time: datetime | None = None) -> datetime:
     """Business-window time, independent of wall-clock audit and timeout clocks."""
     value = reference_time or _research_time.get() or datetime.now(timezone.utc)

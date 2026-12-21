@@ -46,6 +46,20 @@ class MomentumBriefTests(unittest.TestCase):
         self.assertEqual(momentum_assessment(item)["state"], "early_signal")
         self.assertEqual(len(momentum_assessment(item)["unmeasured_dimensions"]), 3)
 
+    def test_bound_paper_counters_separate_from_mechanism_and_excluded_posts(self):
+        item = route(age=1)
+        paper = item.evidence[0]
+        paper.identifiers["arxiv"] = "2610.10001"
+        paper.metrics.update(upvotes=18, num_comments=2)
+        paper.raw["hf_featured_at"] = NOW.isoformat()
+        item.excluded_evidence.append(analysis(item))
+        ledger = momentum_assessment(item)
+        self.assertEqual(ledger["state"], "early_signal")
+        self.assertFalse(ledger["records"])
+        self.assertEqual(ledger["work_attention"][0]["metrics"], {"upvotes":18, "num_comments":2})
+        paper.raw["hf_featured_at"] = "unknown"
+        self.assertFalse(momentum_assessment(item)["work_attention"])
+
     def test_one_ordinary_share_is_attention_not_technical_action(self):
         item = route(age=1)
         item.evidence.append(post(item))
@@ -152,6 +166,15 @@ def web_lead(value, number=1):
 
 
 class SecondaryReaderTests(unittest.IsolatedAsyncioTestCase):
+    def test_work_bound_links_outrank_provider_order_and_diversify_hosts(self):
+        value = route(age=1)
+        leads = [web_lead(value) for _ in range(4)]
+        for i, item in enumerate(leads):
+            item.url = f"https://{('a','a','b','z')[i]}.example/{i}"
+            item.title = value.evidence[0].title if i < 3 else "Unrelated story"
+        value.evidence.extend(reversed(leads))
+        self.assertEqual(SecondaryPageReader._ranked_targets(value)[:2], [leads[0], leads[2]])
+
     def page(self, value, *, author="Bob Reviewer", title=None, date=""):
         return (f'<html><head><meta name="author" content="{author}">'
                 f'<meta property="article:published_time" content="{date}"></head><body><article>'

@@ -18,7 +18,14 @@ import urllib.request
 from urllib.parse import urlsplit
 import zipfile
 
-from force_delivery_contract import project_candidate, STAT_FIELDS
+if __package__:
+    from .force_delivery_contract import project_candidate, STAT_FIELDS
+    from .cloud_state import ARTIFACT, STATE_LIMIT
+    from .force_artifacts import GitHubArtifacts
+else:
+    from force_delivery_contract import project_candidate, STAT_FIELDS
+    from cloud_state import ARTIFACT, STATE_LIMIT
+    from force_artifacts import GitHubArtifacts
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -26,19 +33,33 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def source_set(run, artifacts):
+    """Pick the latest complete attempt. Never splice different runs or retries."""
+    groups = {}
+    for row in artifacts:
+        match = ARTIFACT.fullmatch(row["name"])
+        if row["expired"] or not match or match[2] != str(run["id"]):
+            continue
+        key = int(match[3] or 1)
+        kind = "state" if match[1] == "v0-state" else match[1]
+        if kind in groups.setdefault(key, {}):
+            raise ValueError("Duplicate artifact in one attempt")
+        groups[key][kind] = row
+    for attempt in sorted(groups, reverse=True):
+        if len(groups[attempt]) == 3:
+            return attempt, groups[attempt]
+    return None, {}
+
+
 def fetch_sources(root, all_runs=False, skip_runs=()):
-    from force_artifacts import GitHubArtifacts
     client = GitHubArtifacts(os.environ.get("GITHUB_REPOSITORY", "Claude721/AI-Paradigm-Tracking"))
     root.mkdir(parents=True, exist_ok=True)
     folders = []
     for run in reversed(client.runs(8)):
-        if str(run["id"]) in skip_runs:
+        if str(run["id"]) in skip_runs and run.get("run_attempt", 1) == 1:
             continue
-        artifacts = [item for item in client.artifacts(run["id"]) if not item["expired"]]
-        names = {"state": f"paradigm-radar-v0-state-{run['id']}", "report": f"paradigm-radar-report-{run['id']}",
-                 "audit": f"paradigm-radar-audit-{run['id']}"}
-        selected = {kind: next((item for item in artifacts if item["name"] == name), None) for kind, name in names.items()}
-        if not all(selected.values()):
+        attempt, selected = source_set(run, client.artifacts(run["id"]))
+        if not selected:
             continue
         folder = Path(tempfile.mkdtemp(prefix="source-", dir=root))
         for kind, artifact in selected.items():
@@ -53,13 +74,15 @@ def fetch_sources(root, all_runs=False, skip_runs=()):
                                kind == "audit" and name == "run_audit_latest.json")
                     if not allowed or item.is_dir():
                         continue
-                    if name in seen or item.file_size > 256 * 1024 * 1024:
+                    limit = STATE_LIMIT if name == "paradigm_radar.db" else 256 * 1024 * 1024
+                    if name in seen or item.file_size > limit:
                         raise ValueError("Ambiguous or oversized source member")
                     seen.add(name)
                     with bundle.open(item) as source, (folder / name).open("xb") as target:
                         shutil.copyfileobj(source, target)
         meta = json.loads((folder / "state-meta.json").read_text())
-        if str(meta["run_id"]) != str(run["id"]) or meta["commit_sha"] != run["head_sha"]:
+        if (str(meta["run_id"]) != str(run["id"]) or meta["commit_sha"] != run["head_sha"]
+                or meta.get("run_attempt", 1) != attempt):
             raise ValueError("Fetched state provenance differs from its workflow run")
         folders.append(folder)
         if not all_runs:
@@ -155,7 +178,7 @@ def main():
             raise ValueError("Backend ingestion credential is unavailable")
         token = getpass.getpass("Backend ingest token (hidden): ")
     current = call_backend(args.url, token, "/api/radar/status")
-    known = {row["id"] for row in current["reports"]}
+    known = {row["id"] for row in current["reports"] if row.get("status") == "collected"}
     if args.fetch_latest or args.fetch_all:
         skip = {str(row["sourceRunId"]) for row in current["reports"] if row["status"] == "collected"} if args.fetch_all else set()
         folders = fetch_sources(Path(".private/force-handoff"), args.fetch_all, skip)
@@ -166,8 +189,8 @@ def main():
     result = []
     for payload in inputs:
         key = payload["deliveryKey"]
-        if not payload["report"].strip():
-            identity = hashlib.sha256(("AI Paradigm Tracking\n" + key).encode()).hexdigest()
+        identity = hashlib.sha256(("AI Paradigm Tracking\n" + key).encode()).hexdigest()
+        if identity in known or not payload["report"].strip():
             result.append({"deliveryKey": key, "id": identity, "status": "already-collected" if identity in known else "missing-original"})
             continue
         try:

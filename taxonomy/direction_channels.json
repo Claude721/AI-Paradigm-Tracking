@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-03.1",
+  "version": "2026-12-16.1",
   "research_selection": {
     "attention_metric_min": 10, "public_posts_min": 2,
     "repository_stars_min": 50, "repository_forks_min": 10,
@@ -14,8 +14,8 @@
     {"name": "Together AI", "provider": "greenhouse", "url": "https://boards-api.greenhouse.io/v1/boards/togetherai/jobs?content=true", "identity_source": "https://www.together.ai/careers"}
   ],
   "specialized_topics": [
-    {"id": "diffusion_language", "label": "扩散语言模型", "query_phrases": ["diffusion language", "language diffusion", "diffusion LLM", "diffusion large language"], "media_terms": ["扩散语言", "文本扩散", "扩散大模型", "diffusion language", "language diffusion", "diffusion LLM"]},
-    {"id": "decision_scoring", "label": "通用判别与决策评分模型", "query_phrases": ["decision model", "decision language model", "discriminative language model"], "media_terms": ["决策模型", "判别模型", "decision model", "discriminative language"]}
+    {"id": "diffusion_language", "label": "扩散语言模型", "query_phrases": ["diffusion language", "language diffusion", "diffusion LLM", "diffusion large language"], "media_terms": ["扩散语言", "文本扩散", "扩散大模型", "diffusion language", "language diffusion", "diffusion LLM", "diffusion large language"]},
+    {"id": "decision_scoring", "label": "通用判别与决策评分模型", "query_phrases": ["decision model", "decision language model", "discriminative language model", "typed decisions"], "media_terms": ["决策模型", "判别模型", "decision model", "decision language model", "discriminative language", "typed decisions", "typed decision", "选项评分"]}
   ],
   "chinese_terms": {
     "foundation_models": ["基础模型", "大语言模型", "大模型", "混合专家"],

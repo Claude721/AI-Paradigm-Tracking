@@ -173,6 +173,7 @@ class V0DeliveryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(config, "SMTP_USE_SSL", True),
             patch("notifications.email_notifier.smtplib.SMTP_SSL") as smtp,
         ):
+            smtp.return_value.__enter__.return_value.send_message.return_value = {}
             _send_sync(report, result)
         message = smtp.return_value.__enter__.return_value.send_message.call_args.args[0]
         body = message.get_body(preferencelist=("plain",)).get_content()

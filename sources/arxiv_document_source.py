@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from paradigms.models import TechnicalEvidence, nonnegative_number
-from paradigms.authorship import parse_authorship_html
+from paradigms.authorship import merge_byline, parse_authorship_html
 from paradigms.publication import classify_publication, nonresearch_page_reason
 from sources.document_limits import bounded_document_get
 
@@ -117,10 +117,7 @@ class ArxivDocumentClient:
         if parsed["document_excerpt"]:
             evidence.raw["document_excerpt"] = parsed["document_excerpt"]
             evidence.raw["document_source_url"] = str(response.url)
-        if parsed["authors"]:
-            evidence.authors = parsed["authors"]
-        if parsed["author_affiliations"]:
-            evidence.raw["author_affiliations"] = parsed["author_affiliations"]
+        merge_byline(evidence, parsed)
         if parsed["affiliations"]:
             evidence.raw["affiliations"] = parsed["affiliations"]
             if not evidence.organization:
@@ -130,7 +127,8 @@ class ArxivDocumentClient:
             **project_detail.get("author_profile_urls", {}),
         }
         if author_profiles:
-            evidence.raw["author_profile_urls"] = author_profiles
+            evidence.raw["author_profile_urls"] = {**evidence.raw.get("author_profile_urls", {}),
+                **{name: url for name, url in author_profiles.items() if name in evidence.authors}}
         if project_detail.get("author_public_emails"):
             evidence.raw["author_public_emails"] = project_detail[
                 "author_public_emails"
@@ -144,7 +142,10 @@ class ArxivDocumentClient:
             **project_detail.get("author_roles", {}),
         }
         if author_roles:
-            evidence.raw["author_roles"] = author_roles
+            evidence.raw["author_roles"] = {
+                **{name: role for name, role in author_roles.items() if name in evidence.authors
+                   and (name == evidence.authors[0] or role != "第一作者")},
+                **evidence.raw.get("author_roles", {})}
         return {
             "primary_document": (
                 f"已读取 arXiv HTML 正文 {len(parsed['document_excerpt'])} 字符；"
@@ -444,7 +445,8 @@ class _ArxivHTMLParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {key: value or "" for key, value in attrs}
         classes = set(values.get("class", "").split())
-        ignored = tag in {"nav", "footer", "script", "style"} or bool(classes & {"ltx_bibliography", "ltx_note_outer", "ltx_page_footer", "ltx_page_header"})
+        ignored = ("hidden" in values or tag in {"nav", "footer", "script", "style", "dialog", "form"}
+                   or bool(classes & {"ltx_bibliography", "ltx_note_outer", "ltx_page_footer", "ltx_page_header"}))
         if tag not in {"meta", "link", "img", "br", "hr", "input"}:
             self._ignored_tags.append((tag, ignored))
             if ignored:

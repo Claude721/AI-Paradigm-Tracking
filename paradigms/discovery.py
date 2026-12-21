@@ -24,7 +24,7 @@ from sources.curated_intelligence_source import (
     CuratedKOLXSource,
     HighSignalForumSource,
 )
-from sources.hf_papers_source import HuggingFacePapersSource
+from sources.hf_papers_source import DAILY_LIMIT, HuggingFacePapersSource
 from sources.follow_builders_source import FollowBuildersSource
 from sources.openalex_source import OpenAlexSource
 from sources.openreview_source import OpenReviewSource
@@ -99,7 +99,7 @@ class ParadigmDiscovery:
             query_result_limit=config.PARADIGM_SOURCE_QUERY_LIMIT if bounded else None,
         )
         self.hf = HuggingFacePapersSource(
-            lookback_days=self.broad_lookback_days
+            lookback_days=self.broad_lookback_days, daily_window=True
         )
         self.follow_builders = FollowBuildersSource()
         self.priority_pages = PriorityResearchPageSource(
@@ -162,9 +162,13 @@ class ParadigmDiscovery:
         for source in self._sources():
             value = {field: getattr(source, field) for field in ("lookback_days", "high_signal_lookback_days", "seed_arxiv_ids", "venues", "searches", "pages", "organizations", "feed_base_url") if hasattr(source, field)}
             if include_adapters:
+                if isinstance(source, HuggingFacePapersSource):
+                    value["daily_reader"] = ["submittedOnDailyAt-v1", source.daily_window, DAILY_LIMIT]
                 value["origin_input_policy"] = hashlib.sha256(Path(__file__).with_name("publication.py").read_bytes()).hexdigest()
                 if isinstance(source, ArxivSource):
                     value["transport_window"] = [2, source.query_result_limit, source.max_results]
+                if isinstance(source, (ArxivSource, OpenAlexSource)):
+                    value["byline_adapter"] = "work-bound-roster-v1"
                 if isinstance(source, OfficialRepositoryReleaseSource):
                     root = Path(__file__).parent.parent / "sources"
                     value["publication_metadata_policy"] = hashlib.sha256(b"".join(
@@ -232,7 +236,7 @@ class ParadigmDiscovery:
 
         origins = _convert_records(arxiv_raw, lambda item: [_raw_to_origin(item)], source_health[self.arxiv.source_name])
         # HF Daily Papers 可能覆盖 arXiv 查询词之外的重要论文，因此也作为候补原始论文。
-        hf_evidence = _convert_records(hf_raw, lambda item: [_raw_to_origin(item), _hf_to_support(item)],
+        hf_evidence = _convert_records(hf_raw, _hf_evidence,
                                        source_health[self.hf.source_name])
         def convert_follow(item):
             blog = item.source == "follow-builders-blog"
@@ -462,9 +466,10 @@ class ParadigmDiscovery:
         except TimeoutError:
             status = "timed_out"
             error = "TimeoutError"
-            # Only the official adapter exposes typed results committed to its
-            # durable queue before cancellation. Keep them, never mark closed.
-            results = list(getattr(source, "partial_results", [])) if isinstance(source, PriorityResearchPageSource) else []
+            # Retain fully parsed days / committed official tasks without
+            # marking the incomplete window healthy.
+            results = list(getattr(source, "partial_results", [])) if isinstance(
+                source, (PriorityResearchPageSource, HuggingFacePapersSource)) else []
             logger.error(
                 "[%s] 发现源超过 %ss 墙上时间，已取消；本轮覆盖不完整",
                 name,
@@ -479,6 +484,7 @@ class ParadigmDiscovery:
                 name,
             )
         return results, {
+            **({"daily_coverage": dict(source.day_status)} if isinstance(source, HuggingFacePapersSource) else {}),
             "source": name,
             "status": status,
             "error_type": error,
@@ -559,6 +565,11 @@ def _raw_to_origin(item: RawProject) -> TechnicalEvidence:
     )
 
 
+def _hf_evidence(item: RawProject):
+    # Featuring a back-catalogue paper supplies only a work-level signal.
+    return ([] if item.extra.get("hf_support_only") else [_raw_to_origin(item)]) + [_hf_to_support(item)]
+
+
 def _hf_to_support(item: RawProject) -> TechnicalEvidence:
     return TechnicalEvidence(
         source="huggingface-papers",
@@ -566,7 +577,7 @@ def _hf_to_support(item: RawProject) -> TechnicalEvidence:
         title=item.name,
         url=item.url,
         summary="Hugging Face Daily Papers 的收藏、评论与代码仓库信号",
-        published_at=str(item.extra.get("hf_featured_at", item.created_at) or ""),
+        published_at=str(item.extra.get("hf_featured_at") or ""),
         authors=item.extra.get("all_authors", []),
         organization=item.extra.get("organization", ""),
         metrics={
@@ -687,7 +698,8 @@ def _bind_repository_report_releases(items: list[TechnicalEvidence]) -> list[dic
 
 
 def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
-    from .paper_author_gate import OPENALEX_AUTHORSHIP, folded_openalex_authorship, openalex_authorship, paper_author_anchor
+    from .paper_author_gate import (OPENALEX_AUTHORSHIP, folded_openalex_authorship,
+                                    openalex_authorship, paper_author_anchor, _work_keys, _same_work)
     from sources.publication_dates import arxiv_identifier, publication_date_rank
     by_key: dict[str, TechnicalEvidence] = {}
     author_anchors = {}
@@ -699,7 +711,14 @@ def _merge_origins(items: list[TechnicalEvidence]) -> list[TechnicalEvidence]:
         # folding can otherwise collapse it into a launch post or another PDF.
         title_key = "" if item.raw.get("required_report_document") else _safe_title_dedupe_key(item.title)
         if title_key and title_key in title_keys:
-            key = title_keys[title_key]
+            peer_key = title_keys[title_key]
+            peer = by_key[peer_key]
+            # A shared title is not a DOI bridge (e.g. supplementary data,
+            # a review or a second paper). Never overwrite the paper URL's
+            # identifier with another publication's DOI, authors or date.
+            left, right = _work_keys(peer), _work_keys(item)
+            if key not in by_key and not (left and right and not _same_work(left, right)):
+                key = peer_key
         if key not in by_key:
             by_key[key] = item
             if item.evidence_type == EvidenceType.PRIMARY_PAPER:

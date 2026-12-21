@@ -122,10 +122,10 @@ def _run(args):
                 original.backup(output)
                 if output.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                     raise ValueError("恢复数据库完整性检查失败")
-            from runtime_provenance import runtime_provenance
-            metadata.update(commit_sha=runtime_provenance()["commit_sha"], run_id=os.environ.get("GITHUB_RUN_ID", ""),
-                            delivery_recovery={"parent_key": delivery_key, "replacement_key": result["replacement_key"],
-                                               "source_commit": source_ref, "source_zip_sha256": digest})
+            from scripts.cloud_state import metadata as state_metadata
+            metadata = state_metadata(args.output_dir / "paradigm_radar.db",
+                                      delivery_recovery={"parent_key": delivery_key, "replacement_key": result["replacement_key"],
+                                                         "source_commit": source_ref, "source_zip_sha256": digest})
             (args.output_dir / "state-meta.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
         print(json.dumps(summary, ensure_ascii=False, indent=2))
 

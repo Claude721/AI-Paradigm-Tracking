@@ -229,6 +229,7 @@ class WeeklyPublicationTests(unittest.IsolatedAsyncioTestCase):
         stats = await process.run(reference_time=fixture.NOW)
         result, _, _ = await self.publish(process, stats)
         with patch.object(config, 'SMTP_TO', ['offline@example.invalid']), patch.object(config, 'SMTP_USE_SSL', True), patch('notifications.email_notifier.smtplib.SMTP_SSL') as smtp:
+            smtp.return_value.__enter__.return_value.send_message.return_value = {}
             _send_sync(Path(result['report_path']), result)
         message = smtp.return_value.__enter__.return_value.send_message.call_args.args[0]
         body = message.get_body(preferencelist=('plain',)).get_content()

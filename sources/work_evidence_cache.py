@@ -18,6 +18,7 @@ from paradigms.models import (ORIGIN_EVIDENCE_TYPES, EvidenceType, ParadigmCandi
 from paradigms.evidence_association import countable_evidence
 from paradigms.propagation import certify_diffusion, transfer_work_visibility
 from paradigms.search_receipts import search_signature, record_search
+from sources.repository_trial_source import KEY as TRIAL_KEY, RepositoryTrialReader
 
 CHECKPOINT = "work_search_checkpoint"
 PROVIDERS = ("github", "hackernews", "tavily_social_web", "reddit_official", "x_official")
@@ -55,6 +56,14 @@ def _export(probe, signature):
         "coverage": copy.deepcopy(probe.community_coverage)}
 
 
+def _checkpoint(origin, probe, signature):
+    prior = origin.raw.get(CHECKPOINT)
+    result = _export(probe, signature)
+    if isinstance(prior, dict) and prior.get("signature") == signature and TRIAL_KEY in prior:
+        result[TRIAL_KEY] = prior[TRIAL_KEY]
+    origin.raw[CHECKPOINT] = result
+
+
 def _restore(probe, checkpoint, signature):
     if not isinstance(checkpoint, dict) or checkpoint.get("version") != 1 or checkpoint.get("signature") != signature:
         return None
@@ -72,8 +81,9 @@ def _restore(probe, checkpoint, signature):
 
 
 class WorkEvidenceCache:
-    def __init__(self):
+    def __init__(self, *, repository_transport=None):
         self._values, self._locks = {}, {}
+        self.repository_trials = RepositoryTrialReader(repository_transport)
 
     async def attach(self, candidate, community, *, pages=None, deadline=float("inf")):
         """Query each active original once per source/window/configuration.
@@ -113,7 +123,7 @@ class WorkEvidenceCache:
                     except asyncio.CancelledError:
                         certify_diffusion(probe)
                         self._values[signature] = copy.deepcopy(probe)
-                        origin.raw[CHECKPOINT] = _export(probe, signature)
+                        _checkpoint(origin, probe, signature)
                         raise
                     except Exception as exc:
                         record_search(probe, "community_runtime", "failed", reason=type(exc).__name__)
@@ -121,7 +131,7 @@ class WorkEvidenceCache:
                     saved = self._values[signature] = copy.deepcopy(probe)
                 else:
                     self._values.setdefault(signature, copy.deepcopy(saved))
-                origin.raw[CHECKPOINT] = _export(saved, signature)
+                _checkpoint(origin, saved, signature)
             existing = {item.fingerprint: index for index, item in enumerate(candidate.evidence)}
             for item in copy.deepcopy(saved.evidence[1:]):
                 if not countable_evidence(candidate, item):
@@ -131,7 +141,14 @@ class WorkEvidenceCache:
                     links = {str(url).rstrip("/").casefold() for url in origin.raw.get("github_repositories", []) or []}
                     previous = candidate.evidence[index] if index is not None else None
                     linked = item.url.rstrip("/").casefold() in links
-                    if linked or previous is not None and previous.raw.get("relationship") == "paper_linked_repository" and countable_evidence(candidate, previous):
+                    previously_linked = (previous is not None
+                                         and previous.raw.get("relationship") == "paper_linked_repository"
+                                         and countable_evidence(candidate, previous))
+                    if previously_linked and not countable_evidence(probe, previous):
+                        # Another paper's query found the same URL. Keep the
+                        # original association and its own observed counters.
+                        continue
+                    if linked or previously_linked:
                         # Hydration can reveal an official link after the search.
                         # Reuse its measured counters, not a zero-counter seed;
                         # official code is still NOT independent replication.
@@ -161,5 +178,44 @@ class WorkEvidenceCache:
                           result_count=len(ids))
             candidate.community_search_receipts[provider] = merged
         if pages is not None:
-            await pages.read(candidate)
-        certify_diffusion(candidate)
+            # A slow provider cannot borrow a fresh twenty seconds from the
+            # next work. Preserve completed provider receipts on interruption.
+            remaining = deadline - time.monotonic()
+            try:
+                if remaining <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(remaining if remaining != float("inf") else None):
+                    await pages.read(candidate)
+            except TimeoutError:
+                for lead in candidate.evidence:
+                    if (lead.source == "tavily-web" and lead.raw.get("indexed_discovery_only")
+                            and lead.raw.get("secondary_read_status") in (None, "not_attempted", "previously_bound_article")):
+                        lead.raw["secondary_read_status"] = "time_budget_interrupted"
+            certify_diffusion(candidate)
+            # Only record outcomes for leads in the corresponding work query.
+            # Never persist page text, actor data or new URLs in this ledger.
+            from collections import Counter
+            statuses = {item.url: item.raw.get("secondary_read_status", "not_attempted")
+                        for item in candidate.evidence if item.source in {"tavily-web", "read-web-article"}}
+            from paradigms.propagation import verified_diffusion
+            bound = {item.url: item.raw["diffusion_receipt"]["origins"] for item in candidate.evidence
+                     if item.source == "read-web-article" and verified_diffusion(candidate, item)}
+            for origin in candidate.evidence:
+                checkpoint = origin.raw.get(CHECKPOINT)
+                if not isinstance(checkpoint, dict) or origin.evidence_type not in ORIGIN_EVIDENCE_TYPES:
+                    continue
+                leads = {row["url"] for row in checkpoint.get("evidence", ())
+                         if isinstance(row, dict) and row.get("source") == "tavily-web" and row.get("url")}
+                if leads:
+                    checkpoint["page_audit"] = dict(Counter(statuses.get(url, "not_attempted") for url in leads))
+                    # After snippets are scrubbed, prioritize the same URL.
+                    # Still require a fresh page read and full revalidation.
+                    for row in checkpoint["evidence"]:
+                        if (isinstance(row, dict) and row.get("source") == "tavily-web"
+                                and origin.fingerprint in bound.get(row.get("url"), {})):
+                            row["raw"]["secondary_read_status"] = "previously_bound_article"
+        else:
+            certify_diffusion(candidate)
+        for origin in candidate.evidence:
+            if origin.evidence_type == EvidenceType.CONCEPT_ESSAY and countable_evidence(candidate, origin):
+                await self.repository_trials.attach(origin, deadline)

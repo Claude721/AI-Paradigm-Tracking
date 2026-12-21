@@ -18,12 +18,13 @@ from paradigms.models import (
     EvidenceType,
     ParadigmCandidate,
     TechnicalEvidence,
+    _canonical_material_url,
     nonnegative_number,
 )
 
 logger = logging.getLogger(__name__)
 TAVILY_SEARCH_API = "https://api.tavily.com/search"
-SEARCH_IDENTITY_VERSION = 4
+SEARCH_IDENTITY_VERSION = 6
 
 
 class SocialWebSearchClient:
@@ -72,7 +73,8 @@ class SocialWebSearchClient:
             return []
         # Search the actual work, not its model-invented route name or the
         # generic text before a colon. Still one basic request per candidate.
-        query = _work_query(candidate, title, identifier)
+        news = _news_query(candidate, title)
+        query = news or _work_query(candidate, title, identifier)
         search_days = max(
             [
                 config.SOURCING_LOOKBACK_DAYS,
@@ -101,6 +103,10 @@ class SocialWebSearchClient:
         domains = config.TAVILY_DISCOVERY_DOMAINS
         if domains:
             request_payload["include_domains"] = domains
+        elif any(e.evidence_type == EvidenceType.PRIMARY_PAPER for e in candidate.evidence):
+            # Dedicate the one paid search to material beyond the paper index.
+            # Mixed platforms (e.g. papers AND original blogs) stay searchable.
+            request_payload["exclude_domains"] = ["arxiv.org", "scholar.google.com", "doi.org"]
         payload, confirmed = None, False
         try:
             response = await client.post(
@@ -150,7 +156,7 @@ class SocialWebSearchClient:
             "retained_result_count": len(results),
             "filtered_result_count": len(payload["results"]) - len(results),
             "request_id": str(payload.get("request_id") or "")[:200],
-            "query_kind": "work_identity_bound_v4",
+            "query_kind": f"work_news_pair_v{SEARCH_IDENTITY_VERSION}" if news else f"work_identity_bound_v{SEARCH_IDENTITY_VERSION}",
         }
         usage = payload.get("usage")
         if isinstance(usage, dict) and type(usage.get("credits")) is int and usage["credits"] >= 0:
@@ -208,7 +214,11 @@ def _parse_results(
 
     results: list[TechnicalEvidence] = []
     for item in payload.get("results", []):
+        if not isinstance(item, dict):
+            continue
         url = str(item.get("url", "")).strip()
+        if not _canonical_material_url(url):
+            continue  # Never checkpoint userinfo, expiring links or malformed URLs.
         platform = _platform_from_url(url) or "web"
         title = str(item.get("title", "")).strip() or f"{platform} 公开讨论"
         summary = str(item.get("content", "")).strip()
@@ -337,9 +347,32 @@ def work_reference_reason(candidate, text):
                 and any(len(_normalize(name)) >= 8 and _normalize(name) in normalized
                         for name in origin.authors)):
             return "author_and_work_terms"
-        from paradigms.work_identity import alias_reason
+        from paradigms.work_identity import alias_reason, release_reference
+        if release_reference(origin, text):
+            return "release_names"
         if (reason := alias_reason(origin, text)) == "declared_project_url":
             return reason
+    return ""
+
+
+def _news_query(candidate, title):
+    """One supplementary search, not a second purchase. Avoid mirror-only terms."""
+    from collections import Counter
+    from runtime_clock import research_now, research_days
+    from datetime import timedelta
+    from paradigms.work_identity import declared, named_components
+    for origin in candidate.evidence:
+        if origin.evidence_type != EvidenceType.PRIMARY_PAPER or origin.title != title:
+            continue
+        pages, name = declared(origin)
+        if name and "https://" + name + ".github.io" in pages:
+            return f'"{title[:len(name)]}" "{name}.github.io" news'
+        coined, components = named_components(origin)
+        repeated = [token for token, count in Counter(components).items() if count >= 2]
+        if len(repeated) == 1 and coined in origin.summary:
+            now = research_now()
+            year = str(now.year) + " " if (now - timedelta(days=research_days())).year == now.year else ""
+            return f'"{coined}" "{repeated[0]}" {year}news'
     return ""
 
 

@@ -486,6 +486,7 @@ class PriorityResearchPageSource:
 
     def _parse_detail(self, index_url, link, response, cutoff, bibliography_rows, *, bibliography_verifications=None):
         report_repositories: list[str] = []
+        release_urls = ()
         published_report_files: list[str] = []
         if isinstance(response, Exception):
             self.page_coverage[index_url]["detail_failures"] = int(
@@ -556,6 +557,8 @@ class PriorityResearchPageSource:
             article.feed(html_text)
             title = article.title
             body = _compact_text(article.text)
+            from paradigms.work_identity import release_links
+            release_urls = release_links(title or link.title, article.links)
             authors = article.authors
             site_name = article.site_name
             # dateModified 只表示网页最近被编辑，不能把一年前发布的工作
@@ -678,6 +681,7 @@ class PriorityResearchPageSource:
                     "resolved_fetch_host": urlparse(str(response.url)).netloc,
                     "linked_research_documents": linked_documents,
                     "linked_report_repositories": list(dict.fromkeys(report_repositories)),
+                    **({"declared_release_urls": list(release_urls)} if release_urls else {}),
                     "published_report_files": list(dict.fromkeys(published_report_files)),
                     "source_owner_id": str(source_meta.get("owner", "")) if source_meta else "",
                     "document_excerpt_basis": "distributed" if len(body) > summary_limit else "complete",
@@ -988,11 +992,9 @@ class _ArticleParser(HTMLParser):
                 # arXiv's citation_author is explicitly family, given. Keep
                 # all name tokens, but present the same given-family form as
                 # its scholarly API; never reinterpret generic author lists.
-                if (key == 'citation_author' and urlparse(self.base_url).hostname == 'arxiv.org'
-                        and author.count(',') == 1 and not author.startswith(('http://', 'https://'))):
-                    family, given = (part.strip() for part in author.split(','))
-                    if family and given:
-                        author = f'{given} {family}'
+                if key == 'citation_author' and urlparse(self.base_url).hostname == 'arxiv.org':
+                    from .publication_dates import arxiv_author_name
+                    author = arxiv_author_name(author)
                 if author and not author.startswith(("http://", "https://")):
                     self.authors.append(author)
             if key == "og:site_name":

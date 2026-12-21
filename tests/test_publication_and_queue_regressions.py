@@ -217,6 +217,55 @@ class QueueBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.candidate_inputs_current(self.store.load_candidate_snapshots(["historic"])[0]))
         require_completed_research(stats, candidates=process.pending_delivery)
 
+    async def test_changed_dependency_byline_fallback_precedes_extraction_and_wakes_route(self):
+        from tests.test_byline_recovery import FRONT, paper
+        from paradigms.paper_author_gate import PaperAuthorGate
+        old = self.store.observe_origins([paper(99)])[0][0]
+        campaign = self.campaign_with(ParadigmCandidate(key="historic", name="Historic hypothesis", thesis="",
+            problem_shift="", mechanism="", status="pending_deep", evidence=[old]))
+        changed = paper(99)
+        changed.summary += " New measurements."
+        self.store.observe_origins([changed])
+        other = self.store.observe_origins([paper(98)])[0][0]
+        blocked = ParadigmCandidate(key="blocked", name="Independent hypothesis", thesis="",
+            problem_shift="", mechanism="", status="pending_deep", evidence=[other])
+        self.store.save_candidates([blocked])
+        self.store.campaigns.include(campaign.campaign_id, "deep", [
+            (blocked.key, _deep_checkpoint_input_signature(blocked), blocked.to_dict())])
+        revised = paper(98)
+        revised.summary += " Independently revised."
+        self.store.observe_origins([revised])
+        process = self.process(fixture.batch([]))
+        process.delivery_contract_version = 5
+        calls = []
+        def respond(req):
+            calls.append(req.url.path)
+            if req.url.path.startswith("/html/"):
+                return httpx.Response(404)
+            return httpx.Response(200, content=b"%PDF-fixture")
+        gate = process.paper_author_gate = PaperAuthorGate(request_limit=4, transport=httpx.MockTransport(respond))
+        analyze = process.analyzer.run
+        async def review(items):
+            for item in items:
+                self.assertTrue(gate.admits(item))
+                calls.append("review")
+            return await analyze(items)
+        process.analyzer.run = review
+        with patch("sources.paper_byline_source._first_page",
+                   AsyncMock(return_value=FRONT.replace("2610.00001", "2610.00099"))), patch.object(
+                   config, "PARADIGM_RESEARCH_FOCUS_ENABLED", True), patch.object(
+                   config, "PARADIGM_DIRECTION_SIGNALS_ENABLED", False):
+            stats = await process.run(reference_time=fixture.NOW)
+        # Both PDFs identify work 99. Never borrow that byline for work 98.
+        self.assertCountEqual(calls, ["/html/2610.00099v2", "/pdf/2610.00099v2",
+                                      "/html/2610.00098v2", "/pdf/2610.00098v2", "review"])
+        self.assertLess(calls.index("/pdf/2610.00099v2"), calls.index("review"))
+        self.assertEqual(stats["research_service"]["deep_deferrals"], {"blocked": "source_revision_pending"})
+        self.assertEqual(stats["delivery_scope"]["deep_unattempted"], 1)
+        self.assertEqual(stats["delivery_scope"]["deep_completed"], 1)
+        self.assertEqual(self.store.campaigns.pending_keys(campaign.campaign_id, "deep"), {"blocked"})
+        self.assertTrue(self.store.candidate_inputs_current(self.store.load_candidate_snapshots(["historic"])[0]))
+
     async def test_real_concurrent_write_still_fails_exact_checkpoint_compare(self):
         item = self.store.observe_origins([fixture.origin()])[0][0]
         original = ParadigmCandidate(key="cas", name="a", thesis="original", problem_shift="", mechanism="", status="pending_deep", evidence=[item])

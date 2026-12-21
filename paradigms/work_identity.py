@@ -10,7 +10,7 @@ from paradigms.models import EvidenceType, safe_public_contact_target, _canonica
 
 _URL = re.compile(r"https://[a-zA-Z0-9.-]+(?:/[\w./-]*)?")
 _PREFIX = re.compile(r"^([A-Za-z][A-Za-z0-9-]{4,40})\s*[:：]")
-_LABEL = re.compile(r"(?:project(?: page| website)?|code|repository|demo)\s*(?:is )?(?:available )?(?:at )?[:：]?\s*$", re.I)
+_LABEL = re.compile(r"(?:project(?: page| website)?|code|repository|demo|\bgithub)\s*(?:is )?(?:available )?(?:at )?[:：]?\s*$", re.I)
 
 
 @lru_cache(maxsize=16384)
@@ -40,7 +40,50 @@ def _declared(title, comment):
     return tuple(sorted(pages)), name if anchored else ""
 
 
+def release_names(item):
+    """Two names explicitly equated in the official title and introduction."""
+    if item.evidence_type != EvidenceType.TECHNICAL_BLOG:
+        return ()
+    match = re.fullmatch(r"([\w-]+(?: [\w-]+){1,7}),?\s+(?:aka|also known as)\s+([a-z][\w-]{4,40})",
+                         item.title.strip(), re.I)
+    if (not match or match[1].casefold() == match[2].casefold()
+            or item.title.strip().casefold() not in item.summary[:1600].casefold()
+            or not publisher_proof(item)):
+        return ()
+    return match[1], match[2]
+
+
+def release_reference(item, text):
+    names = release_names(item)
+    if not names:
+        return False
+    full, alias = (r"(?<![\w-])" + r"[ _-]".join(map(re.escape, n.split())) + r"(?![\w-])"
+                   for n in names)
+    return bool(re.search(full + r"[^\n]{0,100}" + alias, text, re.I))
+
+
+def release_links(title, links):
+    """Only exact, single release slugs. No organization attribution via slug."""
+    main = re.split(r",?\s+(?:aka|also known as)\s+", title, flags=re.I)[0]
+    slug = re.sub(r"[\s_-]+", "-", main.strip().casefold())
+    if len(slug) < 8 or "-" not in slug:
+        return ()
+    roots = {url.rstrip("/") for _, url in links if isinstance(url, str)
+             and re.fullmatch(r"https://(?:github\.com|huggingface\.co)/[\w.-]+/[\w.-]+/?", url)
+             and url.rstrip("/").rsplit("/", 1)[1].casefold() == slug
+             and safe_public_contact_target("source", url)}
+    return tuple(roots) if len(roots) == 1 else ()
+
+
 def declared(item):
+    if item.evidence_type == EvidenceType.CONCEPT_ESSAY and publisher_proof(item):
+        pages, name = _declared(item.title, item.summary[:1200])
+        if name and len(pages) == 1 and pages[0].startswith("https://github.com/"):
+            return pages, name
+    if item.evidence_type == EvidenceType.TECHNICAL_BLOG and publisher_proof(item):
+        links = item.raw.get("declared_release_urls")
+        if isinstance(links, list):
+            return release_links(item.title, (("", link) for link in links)), ""
     return _declared(item.title, str(item.raw.get("arxiv_comment") or "")[:4096])
 
 
@@ -57,6 +100,80 @@ def alias_reason(item, text):
         return "declared_project_url"
     if name and re.search(r"(?<![a-zA-Z0-9_./-])" + re.escape(name) + r"(?![a-zA-Z0-9_./-])", text, re.I):
         return "project_name_lead"
+    return ""
+
+
+def article_project_reference(item, title, body):
+    """An abbreviated project address in a read article, not an index snippet.
+
+    Require a title alias AND the exact bare root of an author-declared,
+    project-specific host. Do not upgrade this to a verified public post.
+    """
+    pages, name = declared(item)
+    if not name or alias_reason(item, title) != "project_name_lead":
+        return False
+    if not alias_reason(item, title + " " + body):
+        return False  # conflicting arXiv IDs
+    for page in pages:
+        host = urlsplit(page).hostname
+        if host != name + ".github.io" or page != "https://" + host:
+            continue
+        if re.search(r"(?:^|[\s（(【，：])" + re.escape(host) +
+                     r"/?(?=$|[\s，。；、）)】,;]|\.(?=\s|$))", body, re.I):
+            return True
+    return False
+
+
+def named_components(item):
+    """Use only coined names in the original title and abstract."""
+    prefix = _PREFIX.match(item.title)
+    def distinctive(token):
+        return len(token) >= 5 and bool(re.search(r"[a-z][A-Z]", token))
+    if not prefix or not distinctive(prefix[1]):
+        return "", []
+    tokens = re.findall(r"\b[A-Za-z][A-Za-z0-9-]+\b", item.summary)
+    return prefix[1], [t for t in tokens if distinctive(t) and t.casefold() != prefix[1].casefold()]
+
+
+def article_team_reference(item, title, body):
+    """A coined name, the lead author + a coauthor, and a second named component.
+
+    Never infer the identity of a person from an account, or use a generic
+    colon prefix (e.g. "Attention:") to bind an unrelated publication.
+    """
+    name, components = named_components(item)
+    if not components or len(item.authors) < 2:
+        return False
+    if not re.search(r"(?<![A-Za-z0-9_-])" + re.escape(name) + r"(?![A-Za-z0-9_-])", title):
+        return False
+    if not re.search(r"\b" + re.escape(name) + r"\b", body):
+        return False
+    if not set(components).intersection(re.findall(r"\b[A-Za-z][A-Za-z0-9-]+\b", body)):
+        return False
+    def present(author):
+        return (len(author.strip()) >= 7 and len(author.split()) >= 2
+                and re.search(r"(?<!\w)" + re.escape(author) + r"(?!\w)", body, re.I))
+    first = item.authors[0]
+    return bool(present(first) and any(present(a) for a in item.authors[1:]
+                if a.casefold() != first.casefold()))
+
+
+def article_binding(item, title, body):
+    """Only the fetched article itself can supply these anchors."""
+    from types import SimpleNamespace
+    from sources.social_web_search_source import work_reference_reason
+    text = title + " " + body
+    ids = set(re.findall(r"(?<!\d)(\d{4}\.\d{4,5})(?:v\d+)?(?!\d)", text))
+    own = re.sub(r"v\d+$", "", str(item.identifiers.get("arxiv", "")))
+    if ids and ids != {own}:
+        return ""
+    reason = work_reference_reason(SimpleNamespace(evidence=[item]), text)
+    if reason in {"exact_work_title", "canonical_work_url", "stable_work_id", "declared_project_url", "release_names"}:
+        return reason
+    if article_project_reference(item, title, body):
+        return "headline_and_project_domain"
+    if article_team_reference(item, title, body):
+        return "headline_team_and_component"
     return ""
 
 

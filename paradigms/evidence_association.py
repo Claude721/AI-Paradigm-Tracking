@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import hashlib
 import json
+from functools import lru_cache
 from urllib.parse import urlparse
 
 from .models import ORIGIN_EVIDENCE_TYPES, EvidenceType
@@ -29,11 +30,74 @@ def _work_ids(identifiers):
             for key, value in identifiers.items() if key in WORK_ID_KEYS and value}
 
 
+@lru_cache(maxsize=2048)
+def _title_reference(title):
+    if len(_normal(title)) < 20:
+        return None
+    words = re.findall(r"[^\W_]+", title, re.UNICODE)
+    return re.compile(r"(?<!\w)" + r"[\W_]*".join(map(re.escape, words)) + r"(?!\w)", re.I)
+
+
+def repository_catalog(text):
+    """Self-described indexes can point to papers, not transfer adoption to them."""
+    intro = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text[:3000]))
+    return bool(re.search(
+        r"\b(?:curated list of|collection of papers|awesome list|daily papers|reading list|paper list)\b"
+        r"|\b(?:repository|repo|page)\s+(?:brings together|collects|aggregates|lists|is a collection of)"
+        r"\s+(?:our |the |selected |research )*(?:papers|technical reports|publications)\b"
+        r"|(?:本仓库|此仓库|本项目)(?:用于)?(?:汇总|收集|整理).{0,20}(?:论文|技术报告)", intro, re.I))
+
+
+def declared_code_interest(origin, item):
+    """A paper and the measured project must name each other. No owner or uptake inference."""
+    from .models import _evidence_datetime
+    from .paper_author_gate import _work_keys
+    from .work_identity import declared
+    from runtime_clock import research_now
+
+    if (origin.evidence_type != EvidenceType.PRIMARY_PAPER or origin.source != "arxiv"
+            or item.source != "github" or item.evidence_type != EvidenceType.IMPLEMENTATION
+            or item.raw.get("relationship") != "name_and_mechanism_match"
+            or item.raw.get("independence") != "unverified" or item.raw.get("indexed_discovery_only")):
+        return False
+    work = _work_keys(origin).get("arxiv")
+    raw_id = str(origin.raw.get("arxiv_id") or "")
+    if not work or not re.fullmatch(re.escape(work) + r"(?:v[1-9]\d*)?", raw_id):
+        return False
+    pages, name = declared(origin)
+    repos = {url.casefold() for url in pages if url.startswith("https://github.com/")}
+    repo = item.identifiers.get("github")
+    if (not name or not isinstance(repo, str)
+            or not re.fullmatch(r"[a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_.-]{1,100}", repo)
+            or name != repo.split("/")[1].casefold()
+            or item.authors != [repo.split("/")[0]] or item.title != repo
+            or item.url != "https://github.com/" + repo or repos != {item.url.casefold()}
+            or repository_catalog(item.summary)):
+        return False
+    # Dependency links, shared navigation and a project name alone cannot
+    # transfer an entire repository's counters to the current paper.
+    comment = str(origin.raw.get("arxiv_comment") or "")[:4096]
+    if not re.search(r"\b(?:code|repository)\s*(?:is )?(?:available )?(?:at )?[:：]?\s*"
+                     + re.escape(item.url) + r"/?(?=$|[\s;,)]|\.(?:\s|$))", comment, re.I):
+        return False
+    title = _title_reference(origin.title)
+    ids = set(re.findall(r"(?<!\d)(\d{4}\.\d{4,5})(?!\d)", item.summary))
+    if ids - {work} or not (ids == {work} or title and title.search(item.summary)):
+        return False
+    created = _evidence_datetime(item.published_at)
+    updated = _evidence_datetime(item.raw.get("updated_at"))
+    return bool(created and updated and created <= updated <= research_now()
+                and item.published_at == item.raw.get("created_at"))
+
+
 def references_origin(candidate, evidence):
     origins = [item for item in candidate.evidence if item.evidence_type in ORIGIN_EVIDENCE_TYPES]
     ids = _ids(evidence)
-    text = _normal(evidence.title + " " + evidence.summary)
+    text = evidence.title + " " + evidence.summary
     for origin in origins:
+        if evidence.source == "read-web-article":
+            from .propagation import work_reference
+            return bool(work_reference(candidate, evidence))
         if (origin.source == "official-repository-release"
                 and origin.raw.get("required_report_document") == origin.url
                 and evidence.source == origin.source
@@ -41,25 +105,29 @@ def references_origin(candidate, evidence):
                 and evidence.url in (origin.raw.get("github_repositories") or ())
                 and origin.url in (evidence.raw.get("report_document_urls") or ())):
             return True  # Recorded by the same publisher-owned README, not title similarity.
-        if ids & _ids(origin):
+        origin_ids = _ids(origin)
+        if ids and origin_ids:
+            left, right = dict(ids), dict(origin_ids)
+            if any(left[k] != right[k] for k in left.keys() & right.keys()):
+                continue  # Never let a shared title override incompatible work IDs.
+        if ids & origin_ids:
             return True
         if evidence.evidence_type in {EvidenceType.COMMUNITY_DISCUSSION, EvidenceType.SECONDARY_INTERPRETATION}:
             from .work_identity import alias_reason
             if not ids and alias_reason(origin, " ".join((evidence.title, evidence.summary, evidence.url,
                     str(evidence.raw.get("referenced_url", ""))))) == "declared_project_url":
                 return True
-        title = _normal(origin.title)
-        words = re.findall(r"[^\W_]+", origin.title, re.UNICODE)
-        if len(title) >= 20 and words and re.search(r"(?<!\w)" + r"[\W_]*".join(
-                re.escape(word) for word in words) + r"(?!\w)", evidence.title + " " + evidence.summary, re.I):
+        if (pattern := _title_reference(origin.title)) and pattern.search(text):
             return True
         # Require an actual stable reference, never two generic keyword hits.
-        if origin.url and origin.url in evidence.summary:
+        if origin.url and origin.url in evidence.summary and re.search(
+                re.escape(origin.url) + r'''(?=$|[\s<>()\[\]{}"'，。；、]|\.(?=\s|$))''', evidence.summary):
             return True
-        for key, value in _ids(origin):
-            if key == "arxiv" and re.search(r"(?<!\d)" + re.escape(value) + r"(?:v\d+)?(?!\d)", evidence.summary, re.I):
+        for key, value in origin_ids:
+            if key == "arxiv" and value in evidence.summary and re.search(r"(?<!\d)" + re.escape(value) + r"(?:v\d+)?(?!\d)", evidence.summary, re.I):
                 return True
-            if key == "doi" and value in evidence.summary.casefold():
+            if key == "doi" and value in evidence.summary.casefold() and re.search(
+                    re.escape(value) + r"(?![\w./-])", evidence.summary, re.I):
                 return True
     return False
 
@@ -78,7 +146,7 @@ def countable_evidence(candidate, evidence):
         parts = [part.casefold() for part in parsed.path.split("/") if part]
         repository = parts[1] if parsed.hostname in {"github.com", "www.github.com"} and len(parts) >= 2 else ""
         if (re.search(r"^(?:awesome|cookbook|examples?|tutorials?|docs|website)(?:[-_]|$)|(?:arxiv|paper)[-_]daily|(?:paper|reading)[-_]list|research[-_]collection|rss[-_]feed", repository)
-            or re.search(r"\b(?:curated list of|collection of papers|awesome list|daily papers|reading list)\b", evidence.summary[:3000], re.I)):
+            or repository_catalog(evidence.summary)):
             return False  # Even an exact paper citation does not make a list code.
     if evidence.source == "official-repository-release" and evidence.evidence_type not in ORIGIN_EVIDENCE_TYPES:
         # Includes old saved snapshots which predate association receipts.

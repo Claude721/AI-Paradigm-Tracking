@@ -26,6 +26,29 @@ def paper(**kwargs):
 
 
 class AuthorshipParsingTests(unittest.TestCase):
+    def test_hydration_and_old_snapshot_preserve_byline_and_graph_provenance(self):
+        from paradigms.authorship import merge_byline
+        names = ["Aneesh Muppidi", "John Hua Yao", "Ajay Sridhar", "Chelsea Finn"]
+        malformed = {"authors": [*names[:2], "Chelsea Finn", "Stanford University"],
+            "author_affiliations": {"John Hua Yao": ["Affiliation: Ajay Sridhar"], "Chelsea Finn": ["Affiliation:"]}}
+        item = paper(authors=malformed["authors"], raw={"all_authors":names,
+            "author_affiliations":malformed["author_affiliations"], "verified_openalex_authorship":{
+            "work":{"arxiv":"2610.00001"}, "author_id":"https://openalex.org/A99",
+            "source_url":"https://openalex.org/W99", "provider":"openalex_work", "author":names[0],
+            "status":"verified", "institutions":["Stanford University"]}})
+        for hydrated in (False, True):
+            if hydrated:
+                merge_byline(item, malformed)
+                self.assertEqual(item.authors, names)
+            facts = candidate_authorship(candidate([item]), limit=None)
+            self.assertEqual([f.name for f in facts], names)
+            self.assertEqual(facts[0].affiliations, ("Stanford University",))
+            self.assertEqual(facts[0].source_url, "https://openalex.org/W99")
+            self.assertFalse(any(f.affiliations for f in facts[1:]))
+            self.assertFalse(_ungrounded_url_violations("https://openalex.org/W99", [candidate([item])]))
+        item.raw["verified_openalex_authorship"]["work"]["arxiv"] = "2610.00002"
+        self.assertFalse(candidate_authorship(candidate([item]))[0].affiliations)
+
     def test_explicit_author_groups_preserve_individual_affiliations(self):
         html = '''<article>
         <div class="ltx_creator ltx_role_author"><span class="ltx_personname">Alice Chen</span>

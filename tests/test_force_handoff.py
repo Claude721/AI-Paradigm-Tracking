@@ -1,12 +1,10 @@
 import json
 from pathlib import Path
 import sqlite3
-import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from force_handoff import database_deliveries, NoRedirect
+from scripts.force_handoff import database_deliveries, NoRedirect
 
 
 class ForceHandoffTests(unittest.TestCase):

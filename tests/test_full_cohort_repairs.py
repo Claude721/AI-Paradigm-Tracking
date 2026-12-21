@@ -31,6 +31,22 @@ def primary():
 
 
 class EvidenceRepairTests(unittest.TestCase):
+    def test_conflicting_ids_url_prefix_and_catalog_cannot_transfer_interest(self):
+        from sources.official_repository_release_source import _repository_origin_qualification
+        item = candidate([primary()])
+        link = copy.deepcopy(primary())
+        link.identifiers["arxiv"] = "2610.17541"
+        self.assertFalse(references_origin(item, link))
+        link.identifiers = {}
+        link.title = "Not that paper"
+        link.summary = primary().url + "1"
+        self.assertFalse(references_origin(item, link))
+        link.summary = "See (" + primary().url + ")."
+        self.assertTrue(references_origin(item, link))
+        readme = ("# Projects\nThis repository brings together research papers, technical reports, "
+                  "and open-source projects.\n" + "Transformer architecture and training. " * 40)
+        self.assertFalse(_repository_origin_qualification({"name": "LabProjects"}, readme)[0])
+
     def test_exact_paper_citation_in_an_awesome_list_is_not_an_implementation(self):
         item = candidate([primary()])
         aggregate = TechnicalEvidence(source="official-repository-release", evidence_type=EvidenceType.IMPLEMENTATION,
