@@ -844,13 +844,19 @@ class ParadigmStore:
         """同一范式+同一证据签名绝不跨周重复；有实质新证据时标为更新。"""
         selected = []
         with self._connect() as conn:
+            # A verified SMTP receipt without its research snapshot proves only
+            # exact delivery. It cannot supply evidence for a different version.
+            recovered = {(r["key"], r["signature"]) for (raw,) in conn.execute(
+                "SELECT value FROM radar_meta WHERE key GLOB 'delivery-receipt:*'")
+                for r in json.loads(raw)["routes"]}
             for candidate in candidates:
                 row = conn.execute(
                     "SELECT last_reported_signature FROM paradigms WHERE paradigm_key=?",
                     (candidate.key,),
                 ).fetchone()
                 previous = row[0] if row else None
-                if previous == candidate.report_signature:
+                signature = candidate.report_signature
+                if previous == signature or (candidate.key, signature) in recovered:
                     continue
                 if previous:
                     if not config.PARADIGM_ALLOW_UPDATES:

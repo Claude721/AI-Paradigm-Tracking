@@ -85,6 +85,7 @@ def historical_contract(db, campaign, delivery_key, past, reviews, rows):
         issues["delivery_count_mismatch"] += 1
     with closing(sqlite3.connect(":memory:")) as scratch:
         scratch.execute("CREATE TABLE paradigms (paradigm_key TEXT PRIMARY KEY,last_reported_signature TEXT)")
+        scratch.execute("CREATE TABLE radar_meta (key TEXT PRIMARY KEY,value TEXT)")
         scratch.execute("CREATE TABLE report_deliveries (paradigm_key TEXT,payload_json TEXT)")
         view = SimpleNamespace(_connect=lambda: nullcontext(scratch))
         for key, raw, stamp in db.execute(

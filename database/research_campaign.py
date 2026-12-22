@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -86,6 +87,16 @@ def initialize(conn):
         existing = None
     if not existing:
         conn.execute(_ACTIVE_CAMPAIGN_INDEX)
+    # The first query-rotation writer persisted bare arrays. Upgrade only
+    # recognized, well-formed rows, inside the store's schema transaction.
+    for stage, key, raw in conn.execute("""SELECT stage,input_signature,result_json
+            FROM research_stage_cache WHERE stage GLOB 'query-visits-v3:*'
+            AND ltrim(result_json) LIKE '[%'""").fetchall():
+        if _VISITS.fullmatch(stage):
+            payload = {"visits": json.loads(raw)}
+            _validate_cache(stage, key, payload)
+            conn.execute("UPDATE research_stage_cache SET result_json=? WHERE stage=? AND input_signature=?",
+                         (_encode(payload), stage, key))
 
 
 def _now():
@@ -94,6 +105,24 @@ def _now():
 
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+_VISITS = re.compile(r"query-visits-v3:[1-9][0-9]*")
+
+
+def _validate_cache(stage, signature, value):
+    """Use the same contract before a cache write and during snapshot validation."""
+    if not stage or not signature or not isinstance(value, dict):
+        raise ValueError("研究子阶段缓存损坏，缺少阶段、输入签名或结果对象")
+    if _VISITS.fullmatch(stage):
+        rows = value.get("visits")
+        if not isinstance(rows, list):
+            raise ValueError("查询轮换缓存缺少访问记录")
+        for row in rows:
+            if (not isinstance(row, list) or len(row) != 3 or not isinstance(row[0], str)
+                    or datetime.fromisoformat(row[0]).tzinfo is None
+                    or not isinstance(row[1], str) or not row[1] or not isinstance(row[2], bool)):
+                raise ValueError("查询轮换缓存记录损坏")
 
 
 @dataclass
@@ -158,6 +187,7 @@ def _sealed_indexes(conn, before, stage, build, memo, *, since=None):
         if links is None:
             raw, = conn.execute("SELECT discovery_json FROM research_campaigns WHERE campaign_id=?", (campaign,)).fetchone()
             links = build(json.loads(raw)["origins"], datetime.fromisoformat(reference))
+            _validate_cache(stage, key, links)
             if memo is not None:
                 memo[stage, key] = links
             else:
@@ -182,7 +212,7 @@ def recent_queries(conn, before, days, *, memo=None):
                     visits.append([clock.isoformat(), visit["key"], visit["rotatable"]])
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue  # No reliable observation; do not defer the work.
-        return visits
+        return {"visits": visits}
 
     latest = {}
     def remember(stamp, key, rotatable):
@@ -190,8 +220,8 @@ def recent_queries(conn, before, days, *, memo=None):
         if key not in latest or when >= latest[key][0]:
             latest[key] = when, rotatable is True
 
-    for visits in _sealed_indexes(conn, before, f"query-visits-v3:{days}", build, memo, since=since):
-        for row in visits:
+    for index in _sealed_indexes(conn, before, f"query-visits-v3:{days}", build, memo, since=since):
+        for row in index["visits"]:
             remember(*row)
     # The discovery snapshot can be smaller than the selection census.
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_reviews'").fetchone():
@@ -685,6 +715,7 @@ class CampaignStore:
         return results
 
     def cache_save(self, stage, signature, result):
+        _validate_cache(stage, signature, result)
         with self.store._connect() as conn:
             conn.execute("INSERT OR REPLACE INTO research_stage_cache VALUES (?, ?, ?, ?)", (stage, signature, _encode(result), _now()))
 
@@ -705,5 +736,4 @@ def validate(conn):
         if kind not in {"origin", "deep", "refresh"} or not identity or not revision or outcome not in {"running", "interrupted", "returned", "completed", "budget_deferred", "execution_failed", "dependency_pending"} or conn.execute("SELECT 1 FROM research_campaigns WHERE campaign_id=?", (key,)).fetchone() is None:
             raise ValueError("研究执行尝试账本损坏")
     for stage, signature, payload in conn.execute("SELECT stage, input_signature, result_json FROM research_stage_cache"):
-        if not stage or not signature or not isinstance(json.loads(payload), dict):
-            raise ValueError("研究子阶段缓存损坏")
+        _validate_cache(stage, signature, json.loads(payload))

@@ -64,6 +64,15 @@ def pdf_fixture():
 
 
 class OfficialRepositoryReportTests(unittest.IsolatedAsyncioTestCase):
+    def test_malformed_readme_authorities_cannot_drop_valid_sibling_papers(self):
+        from sources.official_repository_release_source import _linked_primary_material
+        paper = "https://arxiv.org/abs/2601.12345"
+        for bad in ("https://host.invalid）说明：", "https://[invalid", "https://doi.org:bad/example",
+                    "https://user@doi.org/example"):
+            text = f"[Paper]({bad})\n[Full paper]({paper})"
+            self.assertEqual(_linked_primary_material("unknown", text, bad), paper)
+            self.assertEqual(_linked_primary_material("unknown", f"[Paper]({bad})", bad), "")
+
     async def repository(self, readme=README, *, requests=None):
         def handle(request):
             if requests is not None:

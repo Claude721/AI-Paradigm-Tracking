@@ -828,10 +828,16 @@ def _linked_primary_material(owner_id: str, readme: str, homepage: str) -> str:
         )
 
     def allowed(value: str) -> bool:
-        parsed = urlparse(value)
-        host = (parsed.hostname or "").casefold().removeprefix("www.")
-        if is_nonresearch_page(value):
-            return False  # Corporate policy/docs are never technical origins.
+        # README prose is untrusted. Reject a malformed authority locally,
+        # before sorting links or scheduling any requests for this repository.
+        try:
+            parsed = urlparse(value)
+            host = (parsed.hostname or "").casefold().removeprefix("www.")
+            if (parsed.scheme not in {"http", "https"} or parsed.username is not None
+                    or parsed.port == 0 or is_nonresearch_page(value)):
+                return False
+        except ValueError:  # Invalid IPv6, port or Unicode authority delimiter.
+            return False
         return bool(
             host
             and host != "github.com"

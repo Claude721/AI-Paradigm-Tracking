@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
+from datetime import timedelta
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,7 @@ import zipfile
 
 import config
 from database.paradigm_store import ParadigmStore
+from database.state_migration import migrate_state
 from notifications import email_notifier as mailer
 from scripts import cloud_state as cloud, force_handoff
 from tests import test_research_archive as archive, test_weekly_publication as weekly, test_v0_delivery as fixture
@@ -45,6 +48,65 @@ class Snapshots(unittest.TestCase):
 
     def download(self, row, target):
         shutil.copyfile(self.root / (row["name"] + ".zip"), target)
+
+    def test_overlapping_window_persists_query_rotation_then_seals_and_restores(self):
+        from tests.test_momentum_acquisition import visited
+        from paradigms.research_agenda import visit_key
+        from database.research_campaign import recent_queries
+        store = ParadigmStore(self.db)
+        stamp = fixture.NOW
+        next_run = stamp + timedelta(days=2)
+        work = visited(fixture.origin(), stamp)
+        campaign = store.campaigns.begin(reference_time=stamp, ordinary_days=7,
+            high_signal_days=7, bootstrap=False, seeds=[])
+        store.campaigns.save_discovery(campaign.campaign_id, fixture.batch([work]))
+        with store._connect() as db:
+            db.execute("UPDATE research_campaigns SET status='delivered', updated_at=?", (stamp.isoformat(),))
+            self.assertEqual(recent_queries(db, next_run, 7, memo={}), {visit_key(work)})
+        for days in (3, 7, 30):
+            self.assertEqual(store.recent_queries(next_run, days), {visit_key(work)} if days == 7 else set())
+        with store._connect() as db:
+            rows = db.execute("SELECT result_json FROM research_stage_cache").fetchall()
+            self.assertEqual(len(rows), 3)
+            self.assertTrue(all(isinstance(json.loads(row[0]), dict) for row in rows))
+        migrate_state(self.db, config.PARADIGM_STATE_SCHEMA_VERSION)
+        groups = cloud.catalog([self.pack(artifact("v0-state"))], "main", 13)
+        dest = self.root/"restored"
+        cloud.restore(groups, dest, self.download)
+        restored = ParadigmStore(dest/cloud.DB)
+        self.assertEqual(restored.recent_queries(next_run, 7), {visit_key(work)})
+        self.assertEqual(cloud.inventory(self.db), cloud.inventory(dest/cloud.DB))
+
+    def test_old_visit_arrays_upgrade_but_invalid_rows_and_other_arrays_are_rejected(self):
+        data = [[fixture.NOW.isoformat(), "work", False]]
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO research_stage_cache VALUES (?,?,?,?)",
+                       ("query-visits-v3:7", "snapshot", json.dumps(data), "old"))
+        migrate_state(self.db, config.PARADIGM_STATE_SCHEMA_VERSION)
+        store = ParadigmStore(self.db)
+        self.assertEqual(store.campaigns.cache_get("query-visits-v3:7", "snapshot"), {"visits":data})
+        for stage, value in (("other", []), ("query-visits-v3:7", {"visits":[["bad","work",True]]}),
+                             ("query-visits-v3:7", {"visits":[[fixture.NOW.isoformat(),"work","false"]]})):
+            with self.assertRaises(ValueError):
+                store.campaigns.cache_save(stage, "invalid", value)
+        self.assertEqual(cloud.inventory(self.db)["research_stage_cache"], 1)
+
+    def test_rescue_includes_wal_but_never_participates_in_automatic_restore(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("INSERT INTO research_stage_cache VALUES ('other','bad','[]','stamp')")
+        db.commit()
+        with self.assertRaisesRegex(ValueError, "研究子阶段缓存损坏"):
+            migrate_state(self.db, config.PARADIGM_STATE_SCHEMA_VERSION)
+        cloud.rescue(self.root)
+        dest = self.root/"rescue"
+        meta = json.loads((dest/"rescue.json").read_text())
+        self.assertFalse(meta["automatic_restore"])
+        self.assertEqual(meta["database_sha256"], cloud.sha256(dest/cloud.DB))
+        self.assertEqual(cloud.inventory(dest/cloud.DB)["research_stage_cache"], 1)
+        self.assertFalse((dest/cloud.META).exists())
+        self.assertFalse(cloud.catalog([artifact("rescue")], "main", 13))
 
     def test_newest_across_pages_retries_and_branches(self):
         first = self.pack(artifact("v0-state"))
@@ -96,6 +158,10 @@ class Snapshots(unittest.TestCase):
         self.assertIn("steps.pipeline.outcome == 'success'", text)
         self.assertIn("python -m scripts.cloud_state seal", text)
         self.assertIn("python -m scripts.cloud_state restore", text)
+        rescue = text.split("id: rescue_state",1)[1].split("      - name:",1)[0]
+        self.assertIn("steps.upload_state.outcome != 'success'", rescue)
+        self.assertIn("always()", rescue)
+        self.assertIn("python -m scripts.cloud_state rescue", rescue)
         for item in ("state", "audit", "report"):
             block = text.split("id: upload_"+item+"\n",1)[1].split("      - name:",1)[0]
             self.assertIn("always()", block)
@@ -108,6 +174,51 @@ class Reports(unittest.IsolatedAsyncioTestCase):
     process = weekly.WeeklyPublicationTests.process
     publish = weekly.WeeklyPublicationTests.publish
     generator = weekly.WeeklyPublicationTests.generator
+
+    async def test_confirmed_memo_without_state_only_prevents_exact_republication(self):
+        process = self.process(accepted=True)
+        stats = await process.run(reference_time=fixture.NOW)
+        result, job, _ = await self.publish(process, stats)
+        route = job.candidates[0]
+        report = Path(result["report_path"])
+        identity = {"commit_sha": "a"*40}
+        stats = dict(delivery_scope=result["delivery_scope"], published_route_count=1,
+                     report_date=job.report_date, delivery_key=job.delivery_key, report_path=report.name)
+        record = dict(status="completed", runtime=identity, pipeline_stats=stats)
+        result = dict(result, runtime=identity, email_sent=True, report_path=report.name)
+        groups = cloud.catalog([artifact("report"), artifact("audit")], "main", 13)
+        dest = ParadigmStore(self.path/"previous.db")
+
+        def download(row, target):
+            with zipfile.ZipFile(target, "w") as archive:
+                if target.name == "audit.zip":
+                    archive.writestr("pipeline_result.json", json.dumps(result))
+                    archive.writestr("run_audit_latest.json", json.dumps(record))
+                else:
+                    archive.write(report, report.name)
+            row["digest"] = "sha256:" + cloud.sha256(target)
+
+        def restore():
+            cloud.recover_confirmations(groups, dest.db_path, "2026-12-01T00:00:00Z", download)
+
+        result["email_sent"] = False
+        restore()
+        result["email_sent"] = True
+        stats["delivery_key"] = "0"*64
+        restore()
+        self.assertEqual(dest.prepare_report([route]), [route])
+        stats["delivery_key"] = job.delivery_key
+        restore()
+        restore()
+        self.assertEqual(dest.prepare_report([route]), [])
+        route.mechanism += "本轮新增机制。"
+        self.assertEqual(dest.prepare_report([route]), [route])
+        self.assertEqual(cloud.inventory(dest.db_path)["research_campaigns"], 0)
+        self.assertEqual(cloud.inventory(dest.db_path)["report_outbox"], 0)
+        with dest._connect() as db:
+            receipts = db.execute("SELECT value FROM radar_meta WHERE key GLOB 'delivery-receipt:*'").fetchall()
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(json.loads(receipts[0][0])["report_content"], report.read_text())
 
     async def test_delivered_body_survives_then_only_exact_receipt_can_restore_it(self):
         process = self.process(accepted=True)

@@ -339,6 +339,25 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      - name: 正常快照未保存时隔离备份本轮数据库
+        id: rescue_state
+        if: ${{ always() && !cancelled() && (steps.pipeline.outcome == 'success' || steps.pipeline.outcome == 'failure') && steps.upload_state.outcome != 'success' && hashFiles('database/paradigm_radar.db') != '' }}
+        timeout-minutes: 2
+        run: python -m scripts.cloud_state rescue
+
+      - name: 保存隔离数据库供人工恢复
+        id: upload_rescue
+        if: ${{ always() && steps.rescue_state.outcome == 'success' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v7
+        with:
+          name: paradigm-radar-rescue-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            database/rescue/paradigm_radar.db
+            database/rescue/rescue.json
+          retention-days: 90
+          if-no-files-found: error
+
       - name: 保存本期报告
         id: upload_report
         if: ${{ always() && !inputs.source_check_only && (github.event_name != 'workflow_dispatch' || !inputs.smoke_only) && hashFiles('reports/output/*.md') != '' }}
