@@ -139,6 +139,53 @@ def _existing_terms(registry):
     return known
 
 
+def watch_terms(item, known):
+    """A local question to revisit, never evidence of shared mechanism or adoption."""
+    from .research_focus import proposed_method
+    if item.evidence_type != EvidenceType.PRIMARY_PAPER:
+        return []
+    method = proposed_method(item.summary)
+    if not method:
+        return []
+    # A background phrase repeated elsewhere in the abstract is not the
+    # proposed operation. A lone two-word topic is too broad for priority.
+    return [t for t in phrases(item.title, method.group()) if t not in known and len(t.split()) >= 3]
+
+
+def watch_peers(items, history, now, registry):
+    """Match specific proposals against earlier work, including the reverse recall."""
+    from .research_agenda import work_key
+    known = _existing_terms(registry)
+    index = defaultdict(dict)
+    for work, meta in history.items():
+        if meta and _evidence_datetime(meta["date"]) <= now:
+            for term in meta["terms"]:
+                index[term][work] = meta["title"]
+    leads, incoming = {}, defaultdict(dict)
+    for item in items:
+        terms = watch_terms(item, known)
+        if not terms:
+            continue
+        work = work_key(item)
+        title = _digest(" ".join(item.title.casefold().split()))
+        peers = {term: sorted(key for key, other in index[term].items()
+                              if key != work and title != other)[:2]
+                 for term in terms if len(index[term]) <= max(3, len(history) // 100)}
+        leads[item.fingerprint] = dict(terms=terms, prior={k: v for k, v in peers.items() if v})
+        if not item.raw.get("rotation_revision"):
+            for term in terms:
+                incoming[term][work] = title
+    for item in items:
+        lead = leads.get(item.fingerprint)
+        if not lead or not item.raw.get("rotation_revision"):
+            continue
+        work = work_key(item)
+        title = _digest(" ".join(item.title.casefold().split()))
+        lead["recalled_by"] = sorted({key for term in lead["terms"] for key, other in incoming[term].items()
+                                     if key != work and title != other})[:2]
+    return leads
+
+
 def _metadata(item):
     from .research_agenda import work_key
     if item.evidence_type != EvidenceType.PRIMARY_PAPER or not item.title.strip() or not item.authors:

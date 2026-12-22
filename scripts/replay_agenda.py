@@ -549,10 +549,25 @@ def observed_direction_reviews(db, campaign, term):
     if not term:
         return []
     from paradigms.direction_review import replay_reviews
-    return [entry for entry in replay_reviews(db, campaign)
+    entries = list(replay_reviews(db, campaign))
+    if not entries:
+        return []
+    # A title phrase used for early triage may differ from SUB's mechanism
+    # wording. Link only prior watch records for the exact material version.
+    terms = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_reviews'").fetchone():
+        for fp, revision, raw in db.execute("""SELECT w.fingerprint,w.revision,w.receipt
+                FROM work_reviews w JOIN research_campaigns c ON c.campaign_id=w.campaign
+                JOIN research_campaigns target ON target.campaign_id=?
+                WHERE (c.campaign_id=target.campaign_id OR (c.status='delivered'
+                  AND julianday(c.updated_at)<julianday(target.reference_time)))
+                  AND json_extract(w.receipt,'$.technical_watch.revision')=w.revision""", (campaign,)):
+            terms[fp,revision] = json.loads(raw)["technical_watch"].get("terms", [])
+    return [entry for entry in entries
             if _matches_text(term, (entry["object"], entry["operation"], entry.get("route_key"),
                 *(text for source in entry["sources"] for text in (
                     source["url"], source["work"], *source["axes"].values(),
+                    *terms.get((source["fingerprint"], source["revision"]), ()),
                     *source.get("functional_axes", {}).values()))))]
 
 

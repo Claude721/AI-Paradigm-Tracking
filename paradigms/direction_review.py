@@ -65,6 +65,7 @@ class Observation:
     forms: tuple
     strengths: set
     questions: set
+    stage: str
 
     @property
     def order(self):
@@ -114,7 +115,12 @@ def comparisons(history):
     for entries in history.by_object.values():
         for _, row, source in entries:
             fp = source["fingerprint"]
-            if (row["kind"] != "origin" or row["child"] or row["decision"] != "observe"
+            # A route-wide assessment cannot be attributed to one of several
+            # papers. Only reuse a single, confirmed source as a comparison.
+            if (row["child"] or row["kind"] not in {"origin", "deep", "refresh"}
+                    or (row["kind"] != "origin" and len(row["sources"]) != 1)
+                    or not (row["decision"] == "observe" or
+                            row["decision"] == "report" and row.get("freshness_deferred") is True)
                     or source.get("evidence_type", "primary_paper") != EvidenceType.PRIMARY_PAPER.value
                     or fp in seen):
                 continue
@@ -125,7 +131,7 @@ def comparisons(history):
                     or (specificity == "partial" and not strengths & {"controlled_validation", "cross_context_transfer"})):
                 continue
             entry = Observation(source, datetime.fromisoformat(row["reference_time"]), axis_forms(source),
-                                strengths, set(follow_up_questions(row["answers"])))
+                                strengths, set(follow_up_questions(row["answers"])), row["kind"])
             for axes in entry.forms:
                 # Keep distinct signal branches visible even when the newest
                 # paper in this operation family belongs to only one of them.
@@ -148,12 +154,42 @@ def comparisons(history):
             plans[identity] = dict(sources=sources, object=key[0], operation=key[1],
                 family=digest(key), match="same_step" if len(key) == 3 else "signal_variant",
                 via="terms" if terms else "function", check=sorted(gaps),
+                stages={p.source["fingerprint"]: p.stage for p in (lead, other)},
                 latest=max(lead.time, other.time).isoformat())
     return list(plans.values())
 
 
 def digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def complementary_checks(checks):
+    """Only an actual control or demonstrated transfer can fill an experimental gap."""
+    return sorted({"controlled_validation", "cross_context_transfer"}.intersection(checks))
+
+
+def joint_selection(plan, papers):
+    """Bind a complementary question to the two inputs selected by the history planner."""
+    return bool(plan and complementary_checks(plan["check"]) and len(papers) == 2
+                and [(s["fingerprint"], s["revision"]) for s in plan["sources"]]
+                == [(p.fingerprint, p.source_revision) for p in papers])
+
+
+def joint_opportunity(candidate, inputs, *, final=False):
+    """A joint screening buys research only for the exact pair. No borrowed evidence."""
+    from .evidence_association import countable_evidence, distinct_origins
+    proof = candidate.direction_opportunity
+    if (not proof or proof.get("route") != candidate.key or not proof.get("checks")
+            or proof["checks"] != complementary_checks(proof["checks"])
+            or candidate.screening_rubric.get("decision") != "deep_dive"
+            or digest(candidate.screening_rubric) != proof.get("screening")
+            or not isinstance(proof.get("sources"), dict)
+            or (final and not candidate.mechanism_origin_support)):
+        return False
+    papers = [p for p in inputs if p.evidence_type == EvidenceType.PRIMARY_PAPER
+              and p.source_revision and countable_evidence(candidate, p)
+              and proof.get("sources", {}).get(p.fingerprint) == p.source_revision]
+    return len(proof["sources"]) == 2 and len(distinct_origins(papers)) == 2
 
 
 def replay_reviews(conn, campaign):

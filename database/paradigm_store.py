@@ -703,8 +703,54 @@ class ParadigmStore:
                 logger.warning("历史交付元数据不完整，跳过该记录的团队回溯")
         return visited, authors
 
+    @staticmethod
+    def _watched_origins(conn, incoming, excluded, before, slots):
+        """Share rotation slots between new peers and oldest unverified proposals."""
+        from paradigms.paper_history import _existing_terms, watch_terms
+        from paradigms.research_agenda import work_key
+        from sources.direction_signal_source import REGISTRY
+        if slots <= 0:
+            return []
+        known = _existing_terms(json.loads(REGISTRY.read_text(encoding="utf-8")))
+        peers = {}
+        for item in incoming:
+            for term in watch_terms(item, known):
+                peers.setdefault(term, set()).add((work_key(item), " ".join(item.title.casefold().split())))
+        rows = conn.execute("""WITH latest AS (
+                SELECT fingerprint, MAX(reviewed) AS seen FROM work_reviews
+                WHERE julianday(reviewed)<julianday(?) GROUP BY fingerprint)
+            SELECT w.fingerprint, w.work_id, json_extract(w.receipt,'$.technical_watch')
+            FROM latest l JOIN work_reviews w ON w.fingerprint=l.fingerprint AND w.reviewed=l.seen
+            JOIN origin_research_state o ON o.fingerprint=w.fingerprint AND o.source_signature=w.revision
+            JOIN evidence_state e ON e.fingerprint=w.fingerprint
+            WHERE w.outcome IN ('identity_retry','identity_wait','opportunity_wait','watch')
+              AND json_extract(w.receipt,'$.technical_watch.revision')=w.revision
+              AND e.last_analyzed_at IS NULL AND NOT EXISTS
+              (SELECT 1 FROM paradigm_evidence pe WHERE pe.fingerprint=w.fingerprint)
+            ORDER BY l.seen,w.fingerprint""", (before.isoformat(),))
+        matched, waiting = [], []
+        for fp, work, payload in rows:
+            if fp in excluded:
+                continue
+            lead = json.loads(payload)
+            others = [title for term in lead.get("terms", ()) for key, title in peers.get(term, ())
+                      if key != work]
+            if (not others or len(matched) >= slots) and (not lead["basis"] or len(waiting) >= slots):
+                continue
+            raw, = conn.execute("SELECT source_payload_json FROM origin_research_state WHERE fingerprint=?", (fp,)).fetchone()
+            item = technical_evidence_from_dict(json.loads(raw))
+            if len(matched) < slots and any(title != " ".join(item.title.casefold().split()) for title in others):
+                matched.append(item)
+            elif lead["basis"] and len(waiting) < slots:
+                waiting.append(item)
+            if len(matched) >= slots and len(waiting) >= slots:
+                break
+        reserve = min(len(waiting), slots // 2)
+        selected = matched[:slots-reserve]
+        return selected + waiting[:slots-len(selected)]
+
     def revisit_origins(self, excluded, limit, *, reference_time=None, window_days=7,
-                        work_hints=()):
+                        work_hints=(), incoming=()):
         """Rotate unanalysed snapshots, without modifying first/last seen or publication dates."""
         if limit <= 0:
             return []
@@ -738,6 +784,8 @@ class ParadigmStore:
                             priority.append(item)
                             if len(priority) >= (limit // 3 + 1) // 2:
                                 break
+                priority += self._watched_origins(conn, incoming, set(excluded) | {i.fingerprint for i in priority},
+                    reference_time, min((limit // 3 + 1) // 2, limit // 3 - len(priority)))
                 recent = conn.execute(base + """
                     AND e.first_seen_at BETWEEN ? AND ?
                     ORDER BY r.seen ASC, e.first_seen_at DESC, e.fingerprint""",
@@ -2375,6 +2423,8 @@ def _deep_checkpoint_input_signature(candidate: ParadigmCandidate) -> str:
     }
     if candidate.mechanism_questions:
         payload["mechanism_questions"] = candidate.mechanism_questions
+    if candidate.direction_opportunity:
+        payload["direction_opportunity"] = candidate.direction_opportunity
     if candidate.prior_paper_support:
         payload["report_paper_continuity"] = {
             "prior_paper_support": candidate.prior_paper_support,

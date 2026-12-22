@@ -58,8 +58,13 @@ def is_reportable(candidate: ParadigmCandidate) -> bool:
         from .research_focus import receipt_current
         receipts = [item.raw["research_focus"] for item in candidate.evidence
                     if item.evidence_type in ORIGIN_EVIDENCE_TYPES and receipt_current(item)]
-        if receipts and not any(value.get("decision") == "research" for value in receipts):
-            return False  # Editorial watch does not rewrite the technical verdict.
+        if not any(value.get("decision") == "research" for value in receipts):
+            if candidate.direction_opportunity:
+                from .direction_review import joint_opportunity
+                if not joint_opportunity(candidate, candidate.evidence, final=True):
+                    return False
+            elif receipts:
+                return False  # Editorial watch does not rewrite the technical verdict.
     return (
         not candidate.rejection_reason
         and candidate.rubric_assessment.get("decision") == "report"

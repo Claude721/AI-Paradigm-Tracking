@@ -1019,6 +1019,8 @@ class ParadigmCandidate:
     # Private references to prior questions. Never include these in evidence,
     # report URLs, attribution, freshness or technical scoring.
     mechanism_questions: list[dict[str, Any]] = field(default_factory=list)
+    # Private selection basis, scoped to a joint SUB screen and two revisions.
+    direction_opportunity: dict[str, Any] = field(default_factory=dict)
     # Earlier, versioned paper judgments carried into a mixed report route for
     # revalidation. They do not authorize evidence for a changed mechanism.
     prior_paper_support: dict[str, Any] = field(default_factory=dict)
@@ -1196,6 +1198,7 @@ def candidate_from_dict(payload: dict[str, Any]) -> ParadigmCandidate:
             "mental_model", "community_coverage", "community_search_receipts", "screening_rubric", "direction_context",
             "rubric_assessment", "freshness_assessment",
             "deep_checkpoint_synthesis_rubric", "mechanism_origin_support", "mechanism_hints", "prior_paper_support",
+            "direction_opportunity",
         },
         numbers={
             "novelty_score", "solidity_score", "scope_score", "momentum_score",
@@ -1206,6 +1209,15 @@ def candidate_from_dict(payload: dict[str, Any]) -> ParadigmCandidate:
     raw_evidence = payload.get("evidence", [])
     raw_excluded = payload.get("excluded_evidence", [])
     raw_researchers = payload.get("researchers", [])
+    pair = payload.get("direction_opportunity", {})
+    if pair and (pair.get("route") != payload.get("key")
+                 or any(not isinstance(pair.get(k), str) or not re.fullmatch(r"[0-9a-f]{64}", pair[k])
+                        for k in ("screening", "signature"))
+                 or not isinstance(pair.get("sources"), dict) or len(pair["sources"]) != 2
+                 or any(not isinstance(v, str) or not v for v in pair["sources"].values())
+                 or not isinstance(pair.get("checks"), list) or not pair["checks"]
+                 or any(k not in ("controlled_validation", "cross_context_transfer") for k in pair["checks"])):
+        raise ValueError("方向复核选材凭据无效")
     support = payload.get("mechanism_origin_support", {})
     if support and (support.get("route_key") != payload.get("key")
             or not isinstance(support.get("mechanism_digest"), str)

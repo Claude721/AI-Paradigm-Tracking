@@ -33,7 +33,8 @@ def _source(item, axes, functional_axes=None):
                 functional_axes=mechanism_axes(functional_axes))
 
 
-def _save(conn, campaign, kind, key, revision, assessment, sources, *, child="", prior_questions=None):
+def _save(conn, campaign, kind, key, revision, assessment, sources, *, child="", prior_questions=None,
+          freshness_deferred=False):
     if not campaign or not revision:
         return
     identity = [campaign, kind, key, revision, child]
@@ -43,6 +44,8 @@ def _save(conn, campaign, kind, key, revision, assessment, sources, *, child="",
                 answers=_answers(assessment), sources=sources)
     if prior_questions:
         data["prior_questions"] = prior_questions
+    if freshness_deferred:
+        data["freshness_deferred"] = True
     conn.execute("""INSERT OR IGNORE INTO research_stage_cache
         (stage,input_signature,result_json,created_at)
         SELECT ?,?,?,? FROM research_campaigns
@@ -82,7 +85,17 @@ def save_review(conn, campaign, kind, revision, candidate):
     hints = active_hints(candidate)
     sources = [_hinted_source(i, hints) for i in candidate.evidence
                if i.evidence_type in ORIGIN_EVIDENCE_TYPES and countable_evidence(candidate, i)]
-    _save(conn, campaign, kind, candidate.key, revision, assessment, sources)
+    # The deep checkpoint may be committed before the weekly editor runs.
+    # Use the frozen batch clock, never today's publication window.
+    deferred = False
+    if assessment["decision"] == "report" and len(sources) == 1:
+        from .models import assess_candidate_freshness
+        window = conn.execute("SELECT reference_time,ordinary_days FROM research_campaigns WHERE campaign_id=?",
+                              (campaign,)).fetchone()
+        if window:
+            deferred = assess_candidate_freshness(candidate, reference_time=datetime.fromisoformat(window[0]),
+                                                  window_days=window[1])["decision"] == "defer"
+    _save(conn, campaign, kind, candidate.key, revision, assessment, sources, freshness_deferred=deferred)
 
 
 def _hinted_source(item, hints):

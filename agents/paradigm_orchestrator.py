@@ -290,7 +290,7 @@ class ParadigmOrchestrator:
                             stats["history_link_index_error"] = type(exc).__name__
                     rotated = self.store.revisit_origins(set(by_identity), config.PARADIGM_RESEARCH_ORIGIN_LIMIT * 2,
                         reference_time=research_now(), window_days=self.ordinary_discovery_lookback_days,
-                        work_hints=hints)
+                        work_hints=hints, incoming=batch.origins)
                     batch.origins.extend(rotated)
                     stats["history_rotation_count"] = len(rotated)
         # 发现源的耗时不可预知，尤其冷启动会翻阅更长窗口。研究阶段的份额
@@ -1535,8 +1535,10 @@ class ParadigmOrchestrator:
             return candidates, identity_deferred, []
         from paradigms.evidence_association import countable_evidence
         from paradigms.research_focus import assess_candidates, admitted, receipt_current
+        from paradigms.direction_review import joint_opportunity
         origins = {}
         active = []
+        paired = set()
         for candidate in candidates:
             inputs = gate.model_inputs(candidate) if gate else candidate.evidence
             usable = [item for item in inputs if item.evidence_type in ORIGIN_EVIDENCE_TYPES
@@ -1545,6 +1547,9 @@ class ParadigmOrchestrator:
                 identity_deferred.append(candidate)
                 continue
             active.append(candidate)
+            if persist and joint_opportunity(candidate, usable):
+                paired.add(candidate.key)
+                continue
             for item in usable:
                 if not receipt_current(item) or item.raw["research_focus"].get("decision") != "research":
                     origins[item.fingerprint] = copy.deepcopy(item)
@@ -1566,7 +1571,7 @@ class ParadigmOrchestrator:
             focus_stats = {}
             # Preserve the real route, its positive association receipts and
             # all retained evidence. A title-only proxy loses that identity.
-            progress = copy.deepcopy(candidates)
+            progress = copy.deepcopy([item for item in candidates if item.key not in paired])
             if gate:
                 for item in progress:
                     gate.project(item)
@@ -1578,8 +1583,13 @@ class ParadigmOrchestrator:
         else:
             return candidates, identity_deferred, []
         kept, watched, failed = [], identity_deferred, []
-        for candidate, updated, outcome in zip(candidates, progress, outcomes, strict=True):
+        checked = {item.key: (item, outcome) for item, outcome in zip(progress, outcomes, strict=True)}
+        for candidate in candidates:
+            if candidate.key in paired:
+                kept.append(candidate)
+                continue
             try:
+                updated, outcome = checked[candidate.key]
                 if outcome == "pending":
                     failed.append(candidate)
                     continue
@@ -1608,6 +1618,7 @@ class ParadigmOrchestrator:
     async def _review_early_direction(self, plan, supporting, deadline, stats, history_index):
         """Recheck both bylines and this window's opportunity before a joint SUB screen."""
         from database.direction_review import finish, load_materials, save_receipt
+        from paradigms.direction_review import joint_selection
         from paradigms.research_focus import receipt_current, select
 
         async def review():
@@ -1620,17 +1631,22 @@ class ParadigmOrchestrator:
                 if len(admitted) != len(papers):
                     stats.setdefault("paper_author_rechecks", []).append(audit)
                     return None, "identity_pending"
+            joint = False
             if config.PARADIGM_RESEARCH_FOCUS_ENABLED and not any(
                     receipt_current(p) and p.raw["research_focus"].get("decision") == "research"
                     for p in papers):
-                # Old papers can supply comparisons, never a new opportunity
-                # by themselves. Use local signals without expanding query quotas.
+                # First check current local signals. A documented experimental
+                # gap filled by a specific peer can also buy one joint screen.
                 selected = await select(papers, supporting, enricher=self.enricher,
                     analyzer=self.analyzer, deadline=deadline, stats={}, query_keys=set())
-                if not selected:
+                joint = not selected and joint_selection(plan, papers)
+                if not selected and not joint:
                     return None, ("opportunity_watch" if all(receipt_current(p) for p in papers)
                                   else "focus_pending")
-            candidate, result = await self.analyzer.review_direction(papers, plan["check"])
+            kwargs = {"selection": plan} if joint else {}
+            candidate, result = await self.analyzer.review_direction(papers, plan["check"], **kwargs)
+            if joint:
+                result["selection"] = "complementary_experiment"
             return finish(self.store, plan, candidate, result, history_index)
 
         try:

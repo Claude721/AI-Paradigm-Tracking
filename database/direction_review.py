@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 
-from paradigms.direction_review import CLOSED, STAGE, comparisons, digest
+from paradigms.direction_review import CLOSED, STAGE, comparisons, complementary_checks, digest
 from paradigms.mechanism_history import MechanismHistory
 from paradigms.models import technical_evidence_from_dict
 
@@ -110,6 +110,11 @@ def finish(store, plan, candidate, result, history_index):
                     (s["fingerprint"], s["revision"]) for s in plan["sources"]}):
                 raise ValueError("方向复核返回外来输入")
             candidate, = store.attach_history([candidate], history_index=history_index)
+            if result.get("selection") == "complementary_experiment":
+                candidate.direction_opportunity = dict(
+                    route=candidate.key, signature=plan["signature"], checks=complementary_checks(plan["check"]),
+                    screening=digest(candidate.screening_rubric),
+                    sources={s["fingerprint"]:s["revision"] for s in plan["sources"]})
             if not store.candidate_inputs_current(candidate):
                 raise ValueError("方向复核原文版本冲突")
             store.save_candidates([candidate])

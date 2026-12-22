@@ -188,6 +188,18 @@ def _relative_trial(sentence, method, title=""):
     return False
 
 
+def proposed_method(text, *, article=False):
+    """Locate a claim for scheduling. This does not validate a result."""
+    method = re.search(r"\bwe (?:introduce|propose|develop|present|design) [^.!?\n]{10,200}"
+                       r"|(?:我们|本文)(?:提出|设计|引入)[^。！？\n]{6,120}", text[:2400], re.I)
+    if not method and article:
+        method = re.search(r"\bwe(?:['’]re | are | )releas(?:ing|e) [^.!?\n]{10,200}", text[:1200], re.I)
+    if not method and not article:
+        method = re.search(r"\bthis (?:paper|report) (?:[^.!?\n]{1,100}\. It )?(?:introduces|proposes|presents|develops) [^.!?\n]{10,180}",
+                           text[:2400], re.I)
+    return method
+
+
 def trial_lead(origin):
     """A traceable executed comparison can merit reading without a headline number.
 
@@ -204,13 +216,7 @@ def trial_lead(origin):
     # This is already-discovered source text. No document fetch or model
     # request is needed to locate a result near the end of an abstract.
     text = origin.summary[:16000]
-    method = re.search(r"\bwe (?:introduce|propose|develop|present|design) [^.!?\n]{10,200}"
-                       r"|(?:我们|本文)(?:提出|设计|引入)[^。！？\n]{6,120}", text[:2400], re.I)
-    if not method and article:
-        method = re.search(r"\bwe(?:['’]re | are | )releas(?:ing|e) [^.!?\n]{10,200}", text[:1200], re.I)
-    if not method and not article:
-        method = re.search(r"\bthis (?:paper|report) (?:[^.!?\n]{1,100}\. It )?(?:introduces|proposes|presents|develops) [^.!?\n]{10,180}",
-                           text[:2400], re.I)
+    method = proposed_method(text, article=article)
     if not method:
         return {}
     for sentence in re.split(r"(?<=[.!?])\s+|[。！？\n]", text[method.start():]):

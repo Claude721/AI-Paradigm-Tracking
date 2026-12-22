@@ -188,8 +188,8 @@ class ParadigmAnalyzer:
         from .direction_review import STAGE, review_instructions
         return _stage_cache_signature("sub", self.model, review_instructions(), STAGE)
 
-    async def review_direction(self, papers, checks):
-        from .direction_review import interpret, review_instructions
+    async def review_direction(self, papers, checks, *, selection=None):
+        from .direction_review import interpret, review_instructions, joint_selection
         from .evidence_association import distinct_origins
         from .research_focus import receipt_current
         if (len(papers) != 2 or len(distinct_origins(papers)) != 2
@@ -201,7 +201,8 @@ class ParadigmAnalyzer:
             raise ValueError("原文或署名凭据未闭合")
         if config.PARADIGM_RESEARCH_FOCUS_ENABLED and not any(
                 receipt_current(p) and p.raw["research_focus"]["decision"] == "research" for p in papers):
-            raise ValueError("方向缺少本轮取材依据")
+            if not joint_selection(selection, papers) or selection["check"] != checks:
+                raise ValueError("方向缺少本轮取材依据")
         visible = [dict(index=i, summary=item.summary[:3200],
                         document_excerpt=re.sub(r"\s+", " ", str(item.raw.get("document_excerpt") or "")).strip()[:1800])
                    for i, item in enumerate(papers)]

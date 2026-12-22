@@ -206,8 +206,9 @@ class Agenda:
         signals, headlines, references = set(), [], []
         from sources.direction_signal_source import REGISTRY
         registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
-        from .paper_history import investigate
+        from .paper_history import investigate, watch_peers
         past = store.paper_history(now, registry) if hasattr(store, "paper_history") else {}
+        leads = watch_peers(self.order, past, now, registry)
         terms, self.graph_history, self.cohorts = investigate(self.order, past, now, options["ordinary_days"], registry)
         self.past = past
         from .propagation import current_event_lead
@@ -266,6 +267,16 @@ class Agenda:
                 row.update(outcome="already_screened", identity="not_checked_unchanged")
             if observed:
                 row["observed_terms"] = observed
+            if item.evidence_type == EvidenceType.PRIMARY_PAPER:
+                lead = leads.get(item.fingerprint, {})
+                if lead.get("prior") or lead.get("recalled_by"):
+                    reasons.append("prior_technical_work")
+                basis = [reason for reason in reasons if reason in ("trial_lead", "prior_technical_work")]
+                if lead and ("comparison_lead" in reasons or "tracked_direction" in reasons or observed):
+                    basis.append("specific_proposal")
+                if basis or lead:
+                    # Keep single proposals searchable even before any peer appears.
+                    row["technical_watch"] = dict(**lead, basis=basis, revision=row["revision"])
             if any(self._prior(row, item, hint, domain)
                    for hint in roster_hints(item) for domain in self._tags(row)):
                 reasons.append("prior_roster_lead")
@@ -347,7 +358,7 @@ class Agenda:
         # A popular channel must not exhaust identity requests. Each lane
         # nominates its next distinct work; signals are not technical votes.
         lanes = []
-        for tag in ("current_event", "specific_team_history", "team_continuity", "prior_roster_lead",
+        for tag in ("current_event", "prior_technical_work", "specific_team_history", "team_continuity", "prior_roster_lead",
                     "tracked_direction", "named_project", "known_institution", "primary_report", "trial_lead",
                     "comparison_lead", "researcher_lead", "recurring_term"):
             group = [i for i in items if tag in self.rows[i.fingerprint]["reasons"]]
@@ -379,7 +390,7 @@ class Agenda:
                 (concrete and why & {"team_continuity", "tracked_direction", "prior_roster_lead"}) or
                 len(concrete) >= 2):
             return 0
-        if ("primary_report" in why or "prior_roster_lead" in why or
+        if ("primary_report" in why or "prior_roster_lead" in why or "prior_technical_work" in why or
                 (concrete and why & {"known_institution", "researcher_lead"})):
             return 1
         return 2
@@ -762,6 +773,8 @@ class Agenda:
                 row["outcome"] = "opportunity_wait"
         trials = [r for r in self.rows.values() if "trial_lead" in r["reasons"] and "representative" not in r]
         stats["work_census"] = {
+            "technical_watch_pending_identity": sum(bool(row.get("technical_watch", {}).get("basis"))
+                and row["outcome"] in {"identity_wait", "identity_retry"} for row in self.rows.values()),
             "sampled_paper_terms": self.cohorts,
             "trial_funnel": {"total": len(trials), "verified": sum(bool(r.get("team_basis")) for r in trials),
                 "observed_attention": sum(r.get("opportunity_sources", {}).get("work_observation", False)

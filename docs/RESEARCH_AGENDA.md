@@ -163,6 +163,14 @@ python scripts/replay_agenda.py /path/to/paradigm_radar.db --batches 8 --find "r
 
 同一版本已经读完的材料仍进入发现清单。取材记录中的 `already_screened` 表示已经有同版初筛完成记录，本次不再占用署名核验、查询和预筛名额。原文换版、明确指定的原点和新事件召回仍走原有检查。回放只认当批保存的复用决定，不能拿今天的已读状态倒填早期批次。
 
+### 身份待补时追查技术线索
+
+论文进入署名核验前，程序会把作者报告的已执行对照、方法声明中的具体技术短语及可用的历史关联写入同版取材回执 `technical_watch`。用 `--find` 查询工作名，在 `trace[].observed_review` 里查看。身份待补仍保留 `identity_wait` 或 `identity_retry`。本批有优先依据且身份待补的数量见 `work_census.technical_watch_pending_identity`。
+
+- `terms` 只保留题名与方法声明共同出现的具体短语，沿用现有英文短语解析，至少三个词，排除召回时使用的通用专题。仅能发现部分措辞相近的工作，跨语言和不同表述仍可能漏配。
+- `basis` 为空时只留可检索线索。已执行对照、具体提案结合对照或方向提示、历史同短语的不同工作，可以提高补查优先级。`prior` 保存历史工作标识，`recalled_by` 记录本轮触发旧论文回查的工作标识。这些均不能证明共同机制或独立承接。
+- 旧记录只占现有历史轮转的部分优先名额，优先查新工作带回的旧线索，同时给等待较久的工作留机会。每次重新核对身份与原文版本。原文换版后仍可普通轮转，旧版优先依据失效。恢复身份后仍需正常选材。未运行新版的旧快照没有这些字段。
+
 ### 追查方向复核
 
 使用同一条 `--find` 命令查询原文链接、技术短语或路线标识。先在 `observed_hypotheses` 核对各自的原始描述和 `functional_axes`，再看 `observed_direction_reviews`。旧批次没有复核记录时返回空列表。回放只读当批保存的复核结果，不补调模型。
@@ -170,6 +178,7 @@ python scripts/replay_agenda.py /path/to/paradigm_radar.db --batches 8 --find "r
 | 字段 | 如何解读 |
 | --- | --- |
 | `sources`、`via` | 两篇原文的标识、版本及术语。通过功能改述匹配时为 `function` |
+| `stages`、`selection` | 两个判断的阶段来源。仅依靠互补实验获得复核时，后者为 `complementary_experiment`，不改变单篇取材结论 |
 | `match`、`check` | `same_step` 表示三项描述对齐，`signal_variant` 表示信号待辨。题号列出可交叉核对的缺口 |
 | `spans` | 引文在两份材料中的字段、位置、长度和摘要值，只用于复核定位 |
 | `family`、`waiting_since` | 同组配对的调度标识和本轮排队起点。早期版本可能没有这两项。排队时间不参与判断论文首发日期或技术价值 |
