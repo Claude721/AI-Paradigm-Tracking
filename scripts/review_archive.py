@@ -72,6 +72,7 @@ async def mail_archive(directory, output):
                "judgments": sum(name.startswith("judgments/") for name in files),
                "capture_errors": sum(len(row["errors"]) for row in files.get("capture-status.json", {}).get("runs", {}).values())}
     summary["capture_status_known"] = bool(files.get("capture-status.json", {}).get("runs"))
+    summary["replay_stages"] = sorted(row["stage"] for name, row in files.items() if name.startswith("replay/"))
     from notifications.email_notifier import send_review_archive_email
     await send_review_archive_email(output, summary)
     print(json.dumps({"archive_bytes": output.stat().st_size,

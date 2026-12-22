@@ -6,7 +6,7 @@
 
 | 配置 | 含义 |
 |---|---|
-| `RESEARCH_ARCHIVE_ENABLED`（可选 Variable） | 默认 true；本地收集 JSON，正式 Workflow 用已有 SMTP 寄数据 ZIP。显式 false 暂停，不删除旧数据 |
+| `RESEARCH_ARCHIVE_ENABLED`（可选 Variable） | 默认 true；本地收集发现、取材、模型审阅及周报成稿记录，正式 Workflow 用已有 SMTP 寄数据 ZIP。显式 false 暂停，不删除旧数据 |
 | `RESEARCH_ARCHIVE_DIR`（本地） | 专用私人目录，默认 `.private/research_archive`；云端固定映射该路径，不读取同名 Variable |
 
 无需新增 Secret/SMTP 设置；旧 RESEARCH_ARCHIVE_KEY、archive_initialize、archive_feedback 已移除。数据 ZIP 发给现有 SMTP_TO 全部收件人，不上传新增的审阅数据 GitHub 制品。业务 reset_state 不涉及你电脑的本地 master，历史累计/人工标签通过离线 merge 保存，不需回传 GitHub。Smoke/信源检查不寄数据附件；人工偏好不参与生产筛选，不新增模型/付费 API。ZIP 未加密，EMAIL_MAX_ATTACHMENT_BYTES 限制单个附件大小，超出后分片寄送。下载、合并、隐私及失败风险见 [RESEARCH_ARCHIVE.md](RESEARCH_ARCHIVE.md)。

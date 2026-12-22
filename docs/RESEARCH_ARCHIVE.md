@@ -24,11 +24,12 @@ aliases.json                  已明确出现的 arXiv/DOI/OpenReview/原文 URL
 calls/<call_id>.json           SUB/MAIN 实际请求、可见回答、验证状态、用量、关联原点版本
 standards/<hash>.json          当时 Rubric、skill 模板、研究配置、执行代码身份
 judgments/<judgment_id>.json   规范化初筛、缓存复用、最终候选快照及请求引用
+replay/<hash>.json             发现输入、取材结果及成稿的独立快照，按运行和研究批次关联
 feedback.json                 人工偏好（唯一日常手动编辑入口）
 capture-status.json           留存错误/运行身份；无材料正文或 Key
 ```
 
-- 所有已审阅原点都留存，包括观察/淘汰，不只保存入选路线。捕获资格预筛、机制抽取（含 Technical Report 索引/分机制）、综合/修复与人物研究；纯报告排版写作、未绑定原点的 Smoke/legacy 调用不纳入该数据集。
+- 所有已审阅原点都留存，包括观察/淘汰，不只保存入选路线。捕获资格预筛、机制抽取（含 Technical Report 索引/分机制）、综合、修复、人物研究和逐路线周报写作。未绑定原点的 Smoke 和 legacy 调用不纳入。命中缓存的旧稿可能没有本次写作请求。
 - `calls[].request.messages` 是应用实际传给模型客户端的完整消息，包括已抽样/截断的正文、二次材料、修复提示，留存不会再次截断。它不是承诺抓到了整篇论文；`available_document_excerpt` 只表示当时可用节选。
 - 保存当时标准、模型/提供方/服务地址和请求策略。协议适配的参数变化记录在 `transport_policy`。不保存 SDK 凭据、HTTP headers、环境变量全集、隐藏系统指令或 `reasoning_content`。已知密钥/常见认证字符串去敏，`redacted=true` 表示安全替换，不冒称字节级原文。
 - 先保存请求，再执行原有调用；可见回答在 JSON/Rubric 校验之前保存。无效 JSON、重试、失败、取消和未捕获回答保持真实状态，不当作成功样本。`judgments` 是现有规则的规范化结果，**不是模型原话**；模型原始可见输出仍在 `calls`。没有进入 MAIN 不伪造 MAIN 判断，只有进入深挖也不自动成为最终正样本。
@@ -36,6 +37,20 @@ capture-status.json           留存错误/运行身份；无材料正文或 Key
 - 原点使用明确 ID/URL，不按标题猜合并。内容变化追加版本，一报告多机制/多原点一路线通过 `origin_refs`、`candidate_key`、`mechanism_id` 和请求 ID 关联。本地合并若将补全 ID 的新批次映射到已有原点，会保留 `imported_origin_id`，不改原始 prompt/模型回答/判断结果。
 - 候选快照中的 `excluded_evidence` 保留模型判为无关的原对象；它不是未经读取的新材料，也不提供报告事实。完整模型输入与原始输出仍按请求记录关联，执行失败样本不自动成为负标签，人工反馈与合并规则不变。
 - 开启前/其他 Runner 的旧缓存不能反推原始输入。复用时有原始请求则引用；没有则明确缺失，不伪造旧 prompt/标准，不付费补跑。每个邮件是本轮增量，不冒称云端累计全文档案。
+
+## 没有本周数据库时回放
+
+保留同一次运行的原始 ZIP 或同目录下全部同名分片。以下命令只读附件，分片可指定其中任意一片。不要混用不同运行或用已合并的总库替代。
+
+```bash
+python scripts/replay_agenda.py --reviews .private/inbox/research-reviews-123-1.zip --verify --find "工作名"
+python scripts/replay_agenda.py .private/prior/paradigm_radar.db --reviews .private/inbox/research-reviews-123-1.zip --snapshot selection --verify
+```
+
+- 默认优先读取 `intake`，即取材前已经汇总的原点、补充材料及覆盖记录。续跑已有冻结名单时可能只有 `selection`，其中包含取材后的材料、原始选中范围和可用的逐项回执。尚未做出决定时 `historical_scope` 为 null。未入模的观察也能按标题或网址查找。
+- `private_replay` 列出实际阶段、脱敏、捕获错误和历史库是否提供。只拿附件时用临时空库模拟缺失的历史。若有前一期可信快照，可按第二条命令补充历史。离线模拟使用当前程序和历史时钟，不访问提供方，不写回生产。历史附件没有发现快照时，程序拒绝由入模样本反推全量观察。
+- `rendered` 保存发送前的正文、路线顺序、交付范围和排除记录。非空周报用同次研究候选重算路线签名，按当前规则检查正文和原文链接。缺候选、签名不符和正文违规分开报告。未成稿显示 `absent`，空路线回执显示 `receipt_only`。核验通过只覆盖已有材料，投递结果仍须对照审计与 SMTP 回执。
+- 每个快照独立校验摘要并引用当时标准。临时正文、凭据和请求头不进发现快照。发现前未抓到的材料、外部查询的未保存响应、隐藏推理、不同提示下模型本会给出的回答不能还原。保留正常状态库和审计制品，附件不能恢复待办数据库。
 
 ## 电脑上累计保存与人工修改
 

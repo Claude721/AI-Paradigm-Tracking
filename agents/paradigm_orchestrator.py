@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict
 import copy
+import json
 import logging
 import sqlite3
 import time
@@ -502,6 +503,7 @@ class ParadigmOrchestrator:
                 # inputs first so interruption/resume keeps the discovery, not
                 # an empty receipt or a second full fetch.
                 if getattr(self, "delivery_contract_version", None) == 5:
+                    review_archive.discovery(self.campaign, batch, resumed=stats["discovery_resumed"])
                     self.store.campaigns.save_discovery(self.campaign.campaign_id, batch)
                 selected = await self._select_origin_scope(batch.origins, deep_deadline, stats, supporting=batch.supporting)
                 # Resolve original dates before binding the source revision.
@@ -532,6 +534,16 @@ class ParadigmOrchestrator:
                 for name in ("formal_report_selection", "origin_qualification_exclusions", "work_census"):
                     if stats.get(name):
                         stats["origin_selection"][name] = stats[name]
+        if getattr(self, "delivery_contract_version", None) == 5:
+            def selection_reviews():
+                if "origin_scope" not in campaign_stats:
+                    return getattr(self, "_review_rows", {})
+                with self.store._connect() as conn:
+                    return {key: json.loads(raw) for key, raw in conn.execute(
+                        "SELECT fingerprint, receipt FROM work_reviews WHERE campaign=?",
+                        (self.campaign.campaign_id,))}
+            review_archive.discovery(self.campaign, batch, selected=selected, reviews=selection_reviews,
+                                     resumed=stats["discovery_resumed"])
         with self.store.transaction():
             # Persist the downstream campaign snapshot before the upstream
             # discovery records are acknowledged. A crash commits both or none.

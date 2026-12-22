@@ -479,6 +479,16 @@ async def _deliver_paradigm_job(store, generator, job, *, recovered: bool,
         return await _deliver_paradigm_job(store, generator, repaired, recovered=recovered,
                                           _publication_repair_allowed=False)
     stats["report_path"] = str(report_path)
+    if stats.get("delivery_contract_version") == 5:
+        from research_archive import review_archive
+        # Rendering is not an SMTP acknowledgement. Preserve even a memo
+        # whose subsequent delivery or state upload fails.
+        review_archive.snapshot("rendered", (stats.get("research_campaign") or {}).get("campaign_id"),
+            lambda: dict(delivery_key=job.delivery_key, report_date=job.report_date,
+                         delivery_scope=stats["delivery_scope"],
+                         publication_excluded=stats.get("publication_excluded", {}),
+                         ordered_keys=[candidate.key for candidate in job.candidates],
+                         content=Path(report_path).read_text(encoding="utf-8")))
     audit_summary = run_audit.write(
         stats,
         status=(

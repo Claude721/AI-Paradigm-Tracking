@@ -200,7 +200,7 @@ Technical Report 的旧机制索引恢复时逐项复核：可无损解释的历
 | `paradigm-radar-v0-state-<run_id>` | 云端跨周数据库及状态元数据快照 |
 | `paradigm-radar-audit-<run_id>` | 云端审计、配置诊断和执行代码身份 |
 | `.private/research_archive/` | 本地审阅 JSON：含淘汰/留存样本、实际提示词/可见回答及独立人工反馈；不含密钥 |
-| 邮件 `research-reviews-<run_id>-<attempt>.zip` | 正式 Workflow 单独发出的本轮审阅数据附件，不上传新增的审阅数据 GitHub 制品 |
+| 邮件 `research-reviews-<run_id>-<attempt>.zip` | 正式 Workflow 单独寄送，含发现、取材、模型审阅和周报成稿，可[脱离本周数据库回放](docs/RESEARCH_ARCHIVE.md#没有本周数据库时回放)。不上传新增的审阅数据 GitHub 制品 |
 
 JSON 留存默认开启，不改变研究逻辑、不新增模型调用、不接入训练，**不需要归档 Secret**。Runner 本地收集后用现有 SMTP/收件人独立寄出普通 ZIP，超出单件上限时分片寄送；它不是阶段性研究报告，失败时也尝试寄出已捕获样本。请下载到电脑，用本地 `merge` 累计保存，已有 `feedback.json` 人工标签不被新附件覆盖，原始模型判断不改写。Runner 不会读取你电脑的人工标签；原有业务状态/报告/去敏审计制品保持不变。ZIP 未加密，请私下保存。操作见[本地留存与人工反馈](docs/RESEARCH_ARCHIVE.md)。
 

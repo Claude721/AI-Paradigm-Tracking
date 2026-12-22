@@ -41,6 +41,7 @@ from .mechanism_links import mechanism_axes
 from .mechanism_evolution import comparison_receipt, publication_day
 from .mechanism_history import prompt_questions
 from .rubric import (
+    RubricContractError,
     evaluate_rubric,
     legacy_dimension_scores,
     rubric_prompt,
@@ -1664,6 +1665,7 @@ class ParadigmSynthesizer:
                         provisional_name=candidate.name,
                         route_family=candidate.route_family,
                         validation_error=validation_error,
+                        evidence_status_options=" / ".join(_EVIDENCE_STATUSES),
                         partial_payload=json.dumps(
                             {
                                 key: partial_payload.get(key)
@@ -1698,6 +1700,11 @@ class ParadigmSynthesizer:
                 )
                 payload = parse_json_completion(response)
                 if partial_payload:
+                    if stage == "paradigm_synthesis_repair":
+                        # A field repair has no primary sources. It cannot rewrite
+                        # the mechanism or grant itself new supporting evidence.
+                        payload = {k: v for k, v in payload.items()
+                                   if k in {"mental_model", "innovation_types", "rubric_answers"}}
                     payload = _merge_structured_payload(partial_payload, payload)
                 partial_payload = payload
                 try:
@@ -1729,7 +1736,7 @@ class ParadigmSynthesizer:
                 return
             except Exception as exc:
                 last_error = exc
-                validation_error = str(exc)
+                validation_error = _synthesis_repair_message(exc, partial_payload)
                 # A broken JSON envelope (including a reasoning-only answer)
                 # still gets its one repair after all candidates' first visits.
                 # Parsed structural failures retain the smaller field repair.
@@ -2178,6 +2185,20 @@ def _merge_structured_payload(
     return merged
 
 
+_EVIDENCE_STATUSES = ("source_fact", "interpretive_compression", "inference", "unknown")
+
+
+def _synthesis_repair_message(error, payload):
+    """Find independent errors for the same retry, without changing the pending draft."""
+    if isinstance(error, RubricContractError) and payload:
+        model = payload.get("mental_model")
+        try:
+            _validate_mental_model(copy.deepcopy(model) if isinstance(model, dict) else {})
+        except ValueError as other:
+            return f"{error}\nmental_model 同时需要核对（适用时修正）：{other}"
+    return str(error)
+
+
 def _validate_mental_model(mental_model: dict[str, object]) -> None:
     """拒绝模块清单式降级稿，要求同一运行图上的递进式理解。"""
     required_text = (
@@ -2187,13 +2208,14 @@ def _validate_mental_model(mental_model: dict[str, object]) -> None:
         "minimal_simulation",
         "counterfactual_and_boundary",
     )
+    errors = []
     missing = [
         name
         for name in required_text
         if not str(mental_model.get(name, "")).strip()
     ]
     if missing:
-        raise ValueError(
+        errors.append(
             "技术心智模型缺少关键部件: "
             + "、".join(missing)
             + "；应重试而不是生成模块清单式降级档案"
@@ -2201,15 +2223,8 @@ def _validate_mental_model(mental_model: dict[str, object]) -> None:
 
     ladder = mental_model.get("resolution_ladder")
     if not isinstance(ladder, list) or not 2 <= len(ladder) <= 6:
-        raise ValueError(
-            "resolution_ladder 必须包含 2 到 6 个真正改变整体理解的下钻节点"
-        )
-    allowed_status = {
-        "source_fact",
-        "interpretive_compression",
-        "inference",
-        "unknown",
-    }
+        errors.append("resolution_ladder 必须包含 2 到 6 个真正改变整体理解的下钻节点")
+        ladder = []
     status_aliases = {
         "source": "source_fact",
         "fact": "source_fact",
@@ -2229,17 +2244,20 @@ def _validate_mental_model(mental_model: dict[str, object]) -> None:
     }
     for index, node in enumerate(ladder, start=1):
         if not isinstance(node, dict):
-            raise ValueError(f"resolution_ladder 第 {index} 项不是结构化节点")
+            errors.append(f"resolution_ladder 第 {index} 项不是结构化节点")
+            continue
         missing_fields = [
             field
             for field in ("question", "answer", "evidence_status", "model_update")
             if not str(node.get(field, "")).strip()
         ]
         if missing_fields:
-            raise ValueError(
+            errors.append(
                 f"resolution_ladder 第 {index} 项缺少: "
                 + "、".join(missing_fields)
             )
+            if "evidence_status" in missing_fields:
+                continue
         raw_status = re.sub(
             r"[^a-z0-9]+",
             "_",
@@ -2247,8 +2265,8 @@ def _validate_mental_model(mental_model: dict[str, object]) -> None:
         ).strip("_")
         normalized_status = status_aliases.get(raw_status, raw_status)
         node["evidence_status"] = normalized_status
-        if normalized_status not in allowed_status:
-            raise ValueError(
+        if normalized_status not in _EVIDENCE_STATUSES:
+            errors.append(
                 f"resolution_ladder 第 {index} 项 evidence_status 无效"
             )
 
@@ -2261,4 +2279,6 @@ def _validate_mental_model(mental_model: dict[str, object]) -> None:
         str(item).strip() for item in runtime
     )
     if not has_training and not has_runtime:
-        raise ValueError("技术心智模型没有闭合训练或运行侧的任何一条因果链")
+        errors.append("技术心智模型没有闭合训练或运行侧的任何一条因果链")
+    if errors:
+        raise ValueError("；".join(errors))

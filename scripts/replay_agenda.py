@@ -35,6 +35,20 @@ def delivery_changes(db, delivery_key):
     return changes
 
 
+def check_selection(scope, reviews, rows, issues, stages):
+    if set(rows) != set(reviews):
+        issues["review_census_mismatch"] += 1
+    if scope != {k for k, r in reviews.items() if r["outcome"] == "selected"}:
+        issues["review_scope_mismatch"] += 1
+    for key in scope:
+        review = reviews.get(key, {})
+        if not review.get("team_basis") or not review.get("signals"):
+            issues["missing_selection_basis"] += 1
+        if key in rows and review.get("revision") != rows[key]["revision"]:
+            stages["post_date_link" if review.get("post_date_revision") == rows[key]["revision"]
+                   else "unlinked_revision"] += 1
+
+
 def historical_contract(db, campaign, delivery_key, past, reviews, rows):
     """Reconcile actual queues and replay the current gate on historical deliveries.
 
@@ -69,17 +83,7 @@ def historical_contract(db, campaign, delivery_key, past, reviews, rows):
     if "origin_scope" in past and origins != scope.union(past.get("origin_dependency_scope", ())):
         issues["scope_queue_mismatch"] += 1
     if reviews or past.get("work_census"):
-        if set(rows) != set(reviews):
-            issues["review_census_mismatch"] += 1
-        if scope != {k for k, r in reviews.items() if r["outcome"] == "selected"}:
-            issues["review_scope_mismatch"] += 1
-        for key in scope:
-            review = reviews.get(key, {})
-            if not review.get("team_basis") or not review.get("signals"):
-                issues["missing_selection_basis"] += 1
-            if key in rows and review.get("revision") != rows[key]["revision"]:
-                stages["post_date_link" if review.get("post_date_revision") == rows[key]["revision"]
-                       else "unlinked_revision"] += 1
+        check_selection(scope, reviews, rows, issues, stages)
     novelty = delivery_changes(db, delivery_key)
     if past.get("published_route_count", len(novelty)) != len(novelty):
         issues["delivery_count_mismatch"] += 1
@@ -616,6 +620,89 @@ def momentum_audit(batch, agenda, ranked, queries, base, versions):
             "protected": sum(tier(i) == 0 for i in queries)}
 
 
+def check_rendered(files, record):
+    """Match publication to this attempt's research, independently of SMTP."""
+    from paradigms.models import candidate_from_dict
+    from reports.paradigm_generator import _editorial_violations
+
+    if not record:
+        return {"status": "absent"}
+    payload = record["payload"]
+    keys = payload["ordered_keys"]
+    routes = payload["delivery_scope"]["routes"]
+    signatures = {row["key"]: row["signature"] for row in routes}
+    if (set(keys) != signatures.keys() or len(keys) != len(signatures)
+            or len(routes) != len(keys) or not payload["content"].strip()):
+        return {"status": "invalid_scope"}
+    if not keys:
+        return {"status": "receipt_only", "routes": 0}
+    completed = {row["key"] for row in payload["delivery_scope"]["execution_receipts"]
+                 if row["kind"] in {"deep", "refresh"} and row["outcome"] == "completed"}
+    if not set(keys) <= completed:
+        return {"status": "research_not_completed"}
+    matched = {}
+    seen = set()
+    for name, row in files.items():
+        if (not name.startswith("judgments/") or row["run_id"] != record["run_id"]
+                or row["stage"] != "candidate_final" or row["candidate_key"] not in signatures):
+            continue
+        key = row["candidate_key"]
+        seen.add(key)
+        item = candidate_from_dict(row["result"]["candidate_snapshot"])
+        if item.key == key and item.report_signature == signatures[key]:
+            matched[key] = item
+    result = {"routes": len(keys), "matched": len(matched)}
+    if seen - matched.keys():
+        return dict(result, status="signature_mismatch")
+    if len(matched) != len(keys):
+        return dict(result, status="missing_snapshots")
+    issues = _editorial_violations(payload["content"], [matched[key] for key in keys], weekly=True)
+    return dict(result, status="editorial_violations" if issues else "verified", violations=len(issues))
+
+
+def review_input(path, stage=None):
+    """Load one attempt, never synthesize delivered rows or trust live feedback as a verdict."""
+    from research_archive import read_bundle, read_mail_attachment
+    files = read_bundle(read_mail_attachment(path))
+    records = [v for name, v in files.items() if name.startswith("replay/")]
+    if not records:
+        raise ValueError("附件没有发现快照，不能从进入模型的样本推断完整取材池")
+    if len({(row["run_id"], row["campaign_id"]) for row in records}) != 1:
+        raise ValueError("请使用单次运行的原始邮件附件，不能跨运行拼接")
+    stages = {row["stage"]: row for row in records}
+    if len(stages) != len(records):
+        raise ValueError("同一阶段有多份快照，无法唯一定位")
+    stage = stage or ("intake" if "intake" in stages else "selection")
+    if stage not in stages:
+        raise ValueError("缺少指定阶段的发现快照")
+    record = stages[stage]
+    payload = record["payload"]
+    selection = stages.get("selection", {}).get("payload", {})
+    fields = ("reference_time", "ordinary_days", "high_signal_days", "attempt")
+    if any(tuple(row["payload"][k] for k in fields) != tuple(payload[k] for k in fields)
+           for row in records if row["stage"] in ("intake", "selection")):
+        raise ValueError("发现与取材的时间窗口或尝试序号不一致")
+    if (datetime.fromisoformat(payload["reference_time"]).tzinfo is None or
+            not all(type(payload[k]) is int and payload[k] > 0 for k in ("ordinary_days", "high_signal_days"))):
+        raise ValueError("发现快照窗口无效")
+    scope = selection.get("origin_scope")
+    reviews = selection.get("reviews", {})
+    if selection and (not isinstance(scope, list) or len(set(scope)) != len(scope)
+                      or not isinstance(reviews, dict)):
+        raise ValueError("取材回执结构无效")
+    status = files.get("capture-status.json", {}).get("runs", {}).get(record["run_id"])
+    from runtime_clock import research_window
+    with research_window(datetime.fromisoformat(payload["reference_time"]), lookback_days=payload["ordinary_days"]):
+        rendered = check_rendered(files, stages.get("rendered"))
+    summary = dict(stage=stage, stages=sorted(stages), run_id=record["run_id"], rendered=rendered,
+                   campaign_id=record["campaign_id"], resumed=payload["resumed"],
+                   redacted=any(row["redacted"] for row in records),
+                   capture_errors=len(status["errors"]) if status else None,
+                   review_count=len(reviews), scope_known=scope is not None,
+                   supporting_count=len(payload["discovery"]["supporting"]))
+    return record["campaign_id"], payload, reviews, scope, summary
+
+
 async def replay(db, args):
     import httpx
     from database.research_campaign import _batch_from_payload
@@ -666,19 +753,27 @@ async def replay(db, args):
     panel = (validate(json.loads(args.benchmark.read_text(encoding="utf-8")))
              if getattr(args, "benchmark", None) else None)
     matched = 0
-    for stamp, days, backfill, payload, original, campaign, delivery_key in db.execute(
+    private = getattr(args, "reviews", None)
+    if private:
+        campaign, frozen, captured, scope, summary = review_input(private, getattr(args, "snapshot", None))
+        summary["prior_state_supplied"] = args.state is not None
+        batches_to_read = [(frozen["reference_time"], frozen["ordinary_days"], frozen["high_signal_days"],
+                            frozen["discovery"], {"origin_scope": scope or []}, campaign, None)]
+    else:
+        batches_to_read = db.execute(
             "SELECT reference_time,ordinary_days,high_signal_days,discovery_json,stats_json,campaign_id,delivery_key "
-            "FROM research_campaigns WHERE status='delivered' ORDER BY reference_time DESC LIMIT ?", (args.batches,)):
+            "FROM research_campaigns WHERE status='delivered' ORDER BY reference_time DESC LIMIT ?", (args.batches,))
+    for stamp, days, backfill, payload, original, campaign, delivery_key in batches_to_read:
         batches += 1
         now = datetime.fromisoformat(stamp)
-        batch = _batch_from_payload(json.loads(payload))
+        batch = _batch_from_payload(payload if private else json.loads(payload))
         if getattr(args, "blind_sample", None):
             print(json.dumps(blind_sample(batch.origins, stamp, args.blind_sample), ensure_ascii=False, indent=2))
             return 0
         if panel and panel["reference_time"] == stamp:
             from scripts.selection_benchmark import observation_revision
             revisions = {i.fingerprint: observation_revision(i) for i in batch.origins}
-        past = json.loads(original)
+        past = original if private else json.loads(original)
         with research_window(now, lookback_days=days):
             calls = []
             def respond(request):
@@ -701,7 +796,9 @@ async def replay(db, args):
             options = dict(reference_time=now, days=backfill, ordinary_days=days,
                            include_recent_arxiv_revisions=True)
             receipts = {}
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_reviews'").fetchone():
+            if private:
+                receipts = captured
+            elif db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_reviews'").fetchone():
                 receipts = {fp: json.loads(raw) for fp, raw in db.execute(
                     "SELECT fingerprint, receipt FROM work_reviews WHERE campaign=?", (campaign,))}
             agenda = Agenda(batch.origins, options=options, supporting=batch.supporting, store=HistoricalCache())
@@ -718,7 +815,7 @@ async def replay(db, args):
             positions = {item.fingerprint:n for n,item in enumerate(order,1)}
             trials = {i.fingerprint: result for i in agenda.order if (result := observed_trial_review(
                 i, agenda.rows[i.fingerprint], receipts.get(i.fingerprint)))}
-            extra = {}
+            extra = {"private_replay": summary} if private else {}
             if verify or getattr(args, "reading", False):
                 observations = [] if panel and panel["reference_time"] == stamp else None
                 directory = getattr(args, "repository_pages", None)
@@ -744,7 +841,19 @@ async def replay(db, args):
                         for row in observations:
                             row["revision"] = revisions[row.pop("fingerprint")]
                         extra["benchmark"] = evaluate(panel, observations)
-                    history = historical_contract(db, campaign, delivery_key, past, receipts, agenda.rows)
+                    if private:
+                        issues, revisions = Counter(), Counter()
+                        if receipts:
+                            check_selection(set(scope), receipts, agenda.rows, issues, revisions)
+                        if scope is not None and not set(scope) <= set(agenda.rows):
+                            issues["unknown_selected_origin"] = 1
+                        if summary["rendered"]["status"] not in ("verified", "receipt_only", "absent"):
+                            issues["rendered_" + summary["rendered"]["status"]] = 1
+                        if summary["capture_errors"]:
+                            issues["capture_errors"] = summary["capture_errors"]
+                        history = {"issues": issues, "revisions": revisions, "delivery_checked": False}
+                    else:
+                        history = historical_contract(db, campaign, delivery_key, past, receipts, agenda.rows)
                     extra["historical"] = history
                     failures += sum(contract["issues"].values()) + sum(history["issues"].values())
                 if getattr(args, "reading", False):
@@ -755,17 +864,17 @@ async def replay(db, args):
                 "trial_reviews_with_observed_identity":len(trials),
                 "trial_funnel":review_funnel(agenda, receipts),
                 "observed_outcomes":dict(Counter(row["outcome"] for row in receipts.values())),
-                "delivery_event_check":delivery_changes(db, delivery_key),
-                "historical_scope":len(past.get("origin_scope", [])), "simulated_gets":len(calls),
+                "delivery_event_check":None if private else delivery_changes(db, delivery_key),
+                "historical_scope":None if private and scope is None else len(past.get("origin_scope", [])), "simulated_gets":len(calls),
                 "verified_from_available_records":len(order),
                 "allocation":agenda.budget,
                 "mode":"offline_as_of_identity_plus_observed_trial_comparison_no_models",
-                "observed_routes":outcomes(db, campaign, delivery_key, past, args.find),
-                "observed_hypotheses":observed_hypotheses(db, campaign, args.find),
-                "observed_direction_reviews":observed_direction_reviews(db, campaign, args.find),
+                "observed_routes":None if private else outcomes(db, campaign, delivery_key, past, args.find),
+                "observed_hypotheses":None if private else observed_hypotheses(db, campaign, args.find),
+                "observed_direction_reviews":None if private else observed_direction_reviews(db, campaign, args.find),
                 "trace":[{"url":item.url, "title":item.title,
                           "observed_byline":observed_byline(item, receipts.get(item.fingerprint)),
-                          "historical_selected":item.fingerprint in past.get("origin_scope", []),
+                          "historical_selected":None if private and scope is None else item.fingerprint in past.get("origin_scope", []),
                           "observed_review":receipts.get(item.fingerprint),
                           "trial_if_observed_identity":trials.get(item.fingerprint),
                           "simulated_supplements":agenda.rows[item.fingerprint].get("identity_attempts"),
@@ -791,7 +900,9 @@ async def replay(db, args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("state", type=Path)
+    parser.add_argument("state", type=Path, nargs="?", help="A prior SQLite snapshot when using --reviews")
+    parser.add_argument("--reviews", type=Path, help="Replay one private weekly ZIP or any one of its parts")
+    parser.add_argument("--snapshot", choices=("intake", "selection"), help="Choose discovery before or after selection")
     parser.add_argument("--headers", type=Path)
     parser.add_argument("--repository-pages", type=Path, help="Offline commit and README responses by URL SHA-256")
     parser.add_argument("--paper-stories", type=Path, help="Offline HN index and native item responses by URL SHA-256")
@@ -805,6 +916,8 @@ if __name__ == "__main__":
     parser.add_argument("--batches", type=int, default=3)
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not args.reviews and (not args.state or args.snapshot):
+        parser.error("provide a state database or --reviews; --snapshot requires --reviews")
     if args.benchmark and not args.verify:
         parser.error("--benchmark requires --verify")
     if args.blind_sample is not None and (args.blind_sample < 1 or args.verify or args.reading):
@@ -815,7 +928,15 @@ if __name__ == "__main__":
                                           *sys.argv[1:]], env=_safe_environment()))
     if not 1 <= args.batches <= 100 or os.environ.get("AI_RADAR_SKIP_DOTENV") != "true":
         parser.error("requires isolation and 1..100 batches")
-    with sqlite3.connect(args.state.resolve().as_uri()+"?mode=ro&immutable=1", uri=True) as db:
+    from contextlib import ExitStack, closing
+    with ExitStack() as stack:
+        state = args.state
+        if state is None:
+            import tempfile
+            from database.paradigm_store import ParadigmStore
+            state = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "unavailable-history.db"
+            ParadigmStore(state)
+        db = stack.enter_context(closing(sqlite3.connect(state.resolve().as_uri()+"?mode=ro&immutable=1", uri=True)))
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         if asyncio.run(replay(db, args)):

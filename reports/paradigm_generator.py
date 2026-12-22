@@ -372,6 +372,7 @@ class ParadigmReportGenerator:
         subject: str,
         temperature: float,
         max_tokens: int,
+        candidate: ParadigmCandidate | None = None,
     ) -> str:
         """保留可读截断正文；连接或不可读输出最多显式重试一次。"""
 
@@ -387,6 +388,7 @@ class ParadigmReportGenerator:
                     else "\n\n上一次请求未完成。请保持事实密度，压缩重复表达并直接输出完整 Markdown。"
                 )
                 response = await run_audit.chat_completion(client, stage=stage, role="main", subject=subject,
+                    archive_context={"candidate": candidate} if candidate is not None else None,
                     model=model,
                     messages=repair_messages(prompt + retry_note, fragment, markdown=True),
                     temperature=temperature,
@@ -517,6 +519,7 @@ class ParadigmReportGenerator:
             content = await self._request_markdown(
                 prompt + repair_note,
                 stage="weekly_route_draft",
+                candidate=candidate,
                 subject=f"{date} / route-{index} / {candidate.name}",
                 temperature=0.2,
                 max_tokens=1600,

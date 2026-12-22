@@ -78,7 +78,7 @@ def _write(path, value):
             os.unlink(temporary)
 
 
-def sanitize(value):
+def sanitize(value, *, replay=False):
     """Do not collect environment/config dumps, HTTP headers or private reasoning."""
     secrets = [str(item) for name in (
         "SUB_AGENT_LLM_API_KEY", "MAIN_AGENT_LLM_API_KEY", "OPENALEX_API_KEY",
@@ -86,17 +86,23 @@ def sanitize(value):
         "TWITTER_BEARER_TOKEN", "REDDIT_CLIENT_SECRET", "SMTP_PASSWORD",
         "SMTP_USERNAME",
     ) for item in (getattr(config, name, ""), os.getenv(name, "")) if item and len(str(item)) >= 6]
+    # Full intake can contain hundreds of thousands of small strings.
+    patterns = tuple(dict.fromkeys(part for secret in secrets for part in (secret, quote(secret, safe=""))))
 
     def clean(item):
         if isinstance(item, dict):
+            if replay:
+                item = {key: part for key, part in item.items() if str(key).lower() not in {
+                    "headers", "request_headers", "response_headers", "cookie", "set-cookie",
+                    "reasoning_content", "private_reasoning", "reasoning_details"}}
             return {str(key): ("[REDACTED_SECRET]" if re.fullmatch(
                 r"(?:[a-z0-9]+[_-])*(?:api[_-]?key|authorization|password|secret|access[_-]?token|refresh[_-]?token)", str(key), re.I
             ) else clean(part)) for key, part in item.items()}
         if isinstance(item, (list, tuple)):
             return [clean(part) for part in item]
         if isinstance(item, str):
-            for secret in secrets:
-                item = item.replace(secret, "[REDACTED_SECRET]").replace(quote(secret, safe=""), "[REDACTED_SECRET]")
+            for secret in patterns:
+                item = item.replace(secret, "[REDACTED_SECRET]")
             item = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1[REDACTED_SECRET]@", item)
             item = re.sub(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED_SECRET]", item)
             return re.sub(r"(?i)([?&](?:api_key|access_token|token|secret|x-amz-signature|signature)=)[^&\s<>\"']+", r"\1[REDACTED_SECRET]", item)
@@ -258,13 +264,30 @@ class ArchiveStore:
                 record[field].append(object_id)
                 _write(path, record)
 
-    def begin_call(self, *, run_id, stage, role, subject, request, context):
-        references = self.references(context)
+    def _standard_id(self):
         standard = _standards()
         standard_id = _digest(standard)
         standard_path = self.directory / "standards" / (standard_id + ".json")
         if not standard_path.exists():
             _write(standard_path, standard)
+        return standard_id
+
+    def replay_snapshot(self, run_id, stage, campaign_id, build):
+        """Freeze decision inputs separately from the database and model labels."""
+        if not isinstance(campaign_id, str) or not campaign_id:
+            raise ArchiveError("Missing campaign for replay snapshot")
+        value = build()
+        payload = sanitize(value, replay=True)
+        record = dict(schema_version=SCHEMA_VERSION, run_id=run_id, stage=stage,
+                      campaign_id=campaign_id, standard_id=self._standard_id(),
+                      created_at=_now(), redacted=payload != value, payload=payload)
+        key = _digest(record)
+        _write(self.directory / "replay" / (key + ".json"), record)
+        return key
+
+    def begin_call(self, *, run_id, stage, role, subject, request, context):
+        references = self.references(context)
+        standard_id = self._standard_id()
         call_id = uuid.uuid4().hex
         signatures = list(context.get("cache_signatures", []))
         signatures += [_bindings.get()[item.fingerprint] for item in context.get("origins", []) if item.fingerprint in _bindings.get()]
@@ -406,7 +429,7 @@ class ArchiveStore:
             for identity in identities:
                 aliases[identity] = target
         for name, value in incoming.items():
-            if name.startswith(("calls/", "judgments/", "standards/")):
+            if name.startswith(("calls/", "judgments/", "standards/", "replay/")):
                 value = copy.deepcopy(value)
                 for ref in value.get("origin_refs", []):
                     if remap[ref["origin_id"]] != ref["origin_id"]:
@@ -456,9 +479,9 @@ def _validate_name(name):
     if name in {"feedback.json", "capture-status.json", "aliases.json"}:
         return
     parts = name.split("/")
-    if len(parts) != 2 or parts[0] not in {"origins", "calls", "standards", "judgments"} or not parts[1].endswith(".json"):
+    if len(parts) != 2 or parts[0] not in {"origins", "calls", "standards", "judgments", "replay"} or not parts[1].endswith(".json"):
         raise ArchiveError("Invalid archive member path")
-    pattern = _HEX if parts[0] in {"origins", "standards"} else _CALL
+    pattern = _HEX if parts[0] in {"origins", "standards", "replay"} else _CALL
     if not pattern.fullmatch(parts[1][:-5]):
         raise ArchiveError("Invalid archive member identity")
 
@@ -486,6 +509,14 @@ def _validate_bundle(files):
         key = filename.removesuffix(".json")
         if kind == "standards" and _digest(value) != key:
             raise ArchiveError("Research standard checksum mismatch")
+        if kind == "replay":
+            if (_digest(value) != key or not isinstance(value.get("payload"), dict)
+                    or value.get("stage") not in ("intake", "selection", "rendered")
+                    or type(value.get("redacted")) is not bool
+                    or not all(isinstance(value.get(k), str) and value[k] for k in
+                               ("run_id", "campaign_id", "stage", "standard_id"))
+                    or "standards/" + value["standard_id"] + ".json" not in files):
+                raise ArchiveError("Invalid replay snapshot or missing standard")
         if kind == "origins":
             if value.get("origin_id") != key or not isinstance(value.get("versions"), dict):
                 raise ArchiveError("Origin identity mismatch")
@@ -520,12 +551,12 @@ def _validate_bundle(files):
 
 
 def _select_run(files, prefix):
-    selected = {name for name, row in files.items() if name.startswith(("calls/", "judgments/"))
+    selected = {name for name, row in files.items() if name.startswith(("calls/", "judgments/", "replay/"))
                 and row.get("run_id", "").startswith(prefix)}
     for name in list(selected):
         selected.update("calls/" + key + ".json" for key in files[name].get("actual_request_ids", []))
     origin_ids = {ref["origin_id"] for name in selected for ref in files[name].get("origin_refs", [])}
-    standard_ids = {files[name]["standard_id"] for name in selected if name.startswith("calls/")}
+    standard_ids = {files[name]["standard_id"] for name in selected if name.startswith(("calls/", "replay/"))}
     selected.update("standards/" + key + ".json" for key in standard_ids)
     result = {name: copy.deepcopy(files[name]) for name in selected}
     for origin_id in origin_ids:
@@ -604,6 +635,21 @@ class ArchiveRecorder:
 
     def judgment(self, stage, context, result, cache_signature=""):
         self._operation("judgment", run_id=self.run_id, stage=stage, context=context, result=result, cache_signature=cache_signature)
+
+    def snapshot(self, stage, campaign_id, build):
+        return self._operation("replay_snapshot", self.run_id, stage, campaign_id, build)
+
+    def discovery(self, campaign, batch, *, selected=None, reviews=None, resumed=False):
+        def build():
+            from database.research_campaign import _batch_payload
+            # Same ephemeral-content rules as SQLite. Freeze before later
+            # author, focus, date or model stages can mutate the objects.
+            return dict(reference_time=campaign.reference_time.isoformat(),
+                        ordinary_days=campaign.ordinary_days, high_signal_days=campaign.high_signal_days,
+                        attempt=campaign.attempt_count, resumed=resumed, discovery=_batch_payload(batch),
+                        origin_scope=None if selected is None else [i.fingerprint for i in selected],
+                        reviews=reviews() if callable(reviews) else (reviews or {}))
+        return self.snapshot("intake" if selected is None else "selection", campaign.campaign_id, build)
 
     def checkpoint(self):
         if config.RESEARCH_ARCHIVE_ENABLED:
