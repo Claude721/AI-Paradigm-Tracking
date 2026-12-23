@@ -74,7 +74,7 @@ async def mail_archive(directory, output):
     summary["capture_status_known"] = bool(files.get("capture-status.json", {}).get("runs"))
     summary["replay_stages"] = sorted(row["stage"] for name, row in files.items() if name.startswith("replay/"))
     saved = False
-    if os.environ.get("COS_ARCHIVE_BUCKET"):
+    if config.COS_ARCHIVE_BUCKET:
         try:
             from scripts.cos_archive import store_reviews
             store_reviews(output)

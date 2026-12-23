@@ -191,7 +191,7 @@ class Fallback(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.call()
         ledger.review_archive.checkpoint()
         for fail in (False, True):
-            with patch.dict(os.environ, {"COS_ARCHIVE_BUCKET": "fixture"}, clear=True), \
+            with patch.object(review_archive.config, "COS_ARCHIVE_BUCKET", "fixture"), \
                     patch.object(archive, "store_reviews", side_effect=TimeoutError if fail else None), \
                     patch("notifications.email_notifier.send_review_archive_email", new=AsyncMock()) as send, \
                     patch("sys.stdout", new_callable=io.StringIO) as output:

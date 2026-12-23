@@ -86,6 +86,10 @@ REPORTS_DIR = BASE_DIR / "reports" / "output"
 # Retention only. Neither human feedback nor these flags affect research gates.
 RESEARCH_ARCHIVE_ENABLED: bool = _env_bool("RESEARCH_ARCHIVE_ENABLED", True)
 RESEARCH_ARCHIVE_DIR: Path = Path(os.getenv("RESEARCH_ARCHIVE_DIR", str(BASE_DIR / ".private" / "research_archive")))
+COS_ARCHIVE_BUCKET: str = os.getenv("COS_ARCHIVE_BUCKET", "").strip()
+COS_ARCHIVE_REGION: str = os.getenv("COS_ARCHIVE_REGION", "").strip() or "ap-shanghai"
+COS_ARCHIVE_SECRET_ID: str = os.getenv("COS_ARCHIVE_SECRET_ID", "")
+COS_ARCHIVE_SECRET_KEY: str = os.getenv("COS_ARCHIVE_SECRET_KEY", "")
 _landscape_value = os.getenv("FRONTIER_LANDSCAPE_PATH", "").strip()
 _landscape_path = Path(_landscape_value).expanduser() if _landscape_value else None
 FRONTIER_LANDSCAPE_PATH = (

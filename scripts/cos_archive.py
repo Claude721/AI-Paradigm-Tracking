@@ -69,17 +69,18 @@ class COS:
 
     @classmethod
     def configured(cls, *, short=False):
+        import config
         from qcloud_cos import CosConfig, CosS3Client
         logging.getLogger("qcloud_cos").setLevel(logging.CRITICAL)
-        region = os.getenv("COS_ARCHIVE_REGION") or "ap-shanghai"
-        bucket = os.getenv("COS_ARCHIVE_BUCKET", "")
+        region = config.COS_ARCHIVE_REGION
+        bucket = config.COS_ARCHIVE_BUCKET
         check(re.fullmatch(r"[a-z0-9][a-z0-9-]*-[0-9]+", bucket)
               and re.fullmatch("[a-z]+-[a-z0-9-]+", region), "Invalid bucket or region")
-        sid, secret = os.getenv("COS_ARCHIVE_SECRET_ID"), os.getenv("COS_ARCHIVE_SECRET_KEY")
+        sid, secret = config.COS_ARCHIVE_SECRET_ID, config.COS_ARCHIVE_SECRET_KEY
         check(sid and secret, "Missing storage credential")
-        config = CosConfig(Region=region, SecretId=sid, SecretKey=secret,
+        options = CosConfig(Region=region, SecretId=sid, SecretKey=secret,
                            Scheme="https", Timeout=25 if short else 90, VerifySSL=True)
-        return cls(CosS3Client(config, retry=0 if short else 2), bucket)
+        return cls(CosS3Client(options, retry=0 if short else 2), bucket)
 
     def size(self, name):
         try:
