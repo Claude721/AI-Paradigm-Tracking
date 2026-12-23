@@ -134,6 +134,60 @@ class ReviewWithoutState(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
 
 
 class CompoundRepair(unittest.IsolatedAsyncioTestCase):
+    async def test_question_patch_replaces_or_appends_by_id_without_rewriting_evidence(self):
+        for missing in (False, True):
+            original = synthesis_payload([0])
+            fixed = copy.deepcopy(original["rubric_answers"][1])
+            if missing:
+                original["rubric_answers"].pop(1)
+            else:
+                original["rubric_answers"][1]["answer"] = "invalid"
+            client, send = client_for(original, {"rubric_answers": [fixed],
+                "mechanism": "forbidden", "excluded_evidence_indices": [0]})
+            item = candidate()
+            mechanism = item.mechanism
+            model = ParadigmSynthesizer(client=client, model="offline")
+            model.defer_retries = True
+            await model.run([item])
+            self.assertEqual(item.rubric_assessment["decision"], "incomplete")
+            await model.run([item])
+            self.assertEqual(send.await_count, 2)
+            self.assertEqual(item.rubric_assessment["decision"], "report")
+            self.assertEqual(item.mechanism, mechanism)
+            self.assertFalse(item.excluded_evidence)
+
+    async def test_ambiguous_incomplete_and_foreign_repairs_stay_pending(self):
+        good = synthesis_payload([0])
+        fixed = good["rubric_answers"][0]
+        for case in ("duplicate", "foreign", "missing_evidence", "bad_option", "ambiguous_base",
+                     "another_error", "type_change", "missing_id"):
+            with self.subTest(case=case):
+                bad = copy.deepcopy(good)
+                bad["rubric_answers"][0]["answer"] = "invalid"
+                rows = [copy.deepcopy(fixed)]
+                patch = {"rubric_answers": rows}
+                if case == "duplicate":
+                    rows.append(fixed)
+                elif case == "foreign":
+                    rows.append(dict(fixed, criterion_id="other_question"))
+                elif case == "missing_evidence":
+                    del rows[0]["evidence"]
+                elif case == "bad_option":
+                    rows[0]["answer"] = "not_valid"
+                elif case == "ambiguous_base":
+                    bad["rubric_answers"].append(fixed)
+                elif case == "another_error":
+                    bad["rubric_answers"][1]["answer"] = "invalid"
+                elif case == "type_change":
+                    patch["innovation_types"] = ["algorithm"]
+                elif case == "missing_id":
+                    del rows[0]["criterion_id"]
+                client, send = client_for(bad, patch)
+                item = candidate()
+                await ParadigmSynthesizer(client=client, model="offline").run([item])
+                self.assertEqual(item.rubric_assessment["decision"], "incomplete")
+                self.assertEqual(send.await_count, 2)
+
     async def test_one_repair_sees_independent_errors_without_rewriting_evidence(self):
         good = synthesis_payload([0])
         bad = copy.deepcopy(good)

@@ -15,7 +15,7 @@ from database.origin_state import source_signature
 from database.paradigm_store import ParadigmStore, _deep_checkpoint_input_signature
 from paradigms.analyzer import ParadigmAnalyzer, ParadigmSynthesizer
 from paradigms.models import EvidenceType, assess_candidate_freshness
-from paradigms.discovery import _merge_origins
+from paradigms.discovery import ParadigmDiscovery, _merge_origins
 from paradigms.paper_author_gate import AUTHOR_HOLD, KNOWN_TEAM_MEMBER, OPENALEX_AUTHORSHIP, PaperAuthorGate
 from runtime_clock import research_window
 from tests.test_research_focus import focus_process
@@ -48,6 +48,67 @@ def graph_peer(item):
 
 
 class PaperAuthorGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_date_lookup_keeps_verified_byline_through_queue_and_restart(self):
+        from sources.publication_dates import resolve_origin_dates
+        paper = origin()
+        paper.source = "huggingface-papers"
+        paper.published_at = "2026-10-07T00:00:00.000Z"
+        preview = copy.deepcopy(paper)
+        helper = fixture.V0DeliveryTests()
+        helper.store = ParadigmStore(Path(self.enterContext(tempfile.TemporaryDirectory())) / "state.db")
+        process = helper.process(batch([paper]), accepted=True)
+        process.delivery_contract_version = 5
+        discover = process.discovery.run
+        process.discovery = ParadigmDiscovery()
+        gate = process.paper_author_gate = PaperAuthorGate(helper.store.campaigns,
+            request_limit=1, transport=httpx.MockTransport(lambda r: httpx.Response(200, text=page(paper))))
+        landing = "[v1] Wed, 7 Oct 2026 10:20:30 UTC"
+        async def resolve(items):
+            return await resolve_origin_dates(items, client_factory=lambda **kwargs: httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda r: httpx.Response(200, text=landing)), **kwargs))
+        with patch.object(ParadigmDiscovery, "run", discover), \
+                patch.object(config, "PARADIGM_RESEARCH_FOCUS_ENABLED", False), \
+                patch("sources.publication_dates.resolve_origin_dates", side_effect=resolve):
+            result = await process.run(reference_time=NOW)
+        self.assertEqual(result["date_verified_byline_reuse"], 1)
+        self.assertEqual(result["analysis_count"], 1)
+        self.assertEqual(len(process.pending_delivery), 1)
+        self.assertEqual(gate.requests, 1)
+        stored = process.pending_delivery[0].evidence[0]
+        self.assertEqual(stored.published_at, "2026-10-07T10:20:30+00:00")
+        self.assertNotEqual(stored.source_revision, source_signature(preview))
+        fresh = PaperAuthorGate(helper.store.campaigns, request_limit=0)
+        await fresh.check([stored], time.monotonic()+5)
+        self.assertTrue(fresh.admits(stored))
+        self.assertEqual(fresh.result(stored), fresh.result(preview))
+
+    async def test_date_proof_requires_same_work_edition_and_unchanged_byline(self):
+        paper = origin()
+        paper.raw.update(arxiv_id="2610.00001v1", arxiv_last_revised_at="prior")
+        gate = PaperAuthorGate(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=page(paper))))
+        await gate.check([paper], time.monotonic()+5)
+        self.assertTrue(gate.admits(paper))
+        dated = copy.deepcopy(paper)
+        dated.published_at = "2026-10-07T00:00:00.000Z"
+        dated.raw.update(publication_date_source="arxiv_submission_history", publication_date_status="verified")
+        for change in (
+            lambda i: i.raw.update(arxiv_id="2610.00001v2"),
+            lambda i: i.raw.update(arxiv_last_revised_at="changed"),
+            lambda i: i.raw.update(author_affiliations={i.authors[0]: ["Other University"]}),
+            lambda i: i.raw.update(publication_date_status="unresolved_pending"),
+            lambda i: i.authors.append("Different Author"),
+            lambda i: i.identifiers.update(arxiv="2610.00002"),
+            lambda i: setattr(i, "summary", "different"),
+            lambda i: setattr(i, "source_revision", "bound"),
+        ):
+            changed = copy.deepcopy(dated)
+            change(changed)
+            self.assertFalse(gate.retain_dated_proof(paper, changed))
+            self.assertFalse(gate.admits(changed))
+        self.assertFalse(PaperAuthorGate().retain_dated_proof(paper, dated))
+        self.assertTrue(gate.retain_dated_proof(paper, dated))
+        self.assertTrue(gate.admits(dated))
+
     async def test_rate_limit_keeps_dispatched_peers_and_stops_the_tail(self):
         limited, healthy, waiting = origin(1), origin(2), origin(3)
         for order in ([limited, healthy, waiting], [healthy, limited, waiting]):

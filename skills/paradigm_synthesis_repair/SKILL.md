@@ -25,7 +25,7 @@ description: 只修复已经解析成功的范式综合 JSON 中缺失或不合�
 如果失败原因指向 `mental_model` 或 `resolution_ladder`，返回完整、可覆盖的 `mental_model`。它必须包含主观察坐标、低分辨率运行图、决定性 intervention、2–6 个逐层提高分辨率的节点、训练或运行因果链、最小模拟、反事实和未闭合接口。
 逐个核对下钻节点的 question、answer、evidence_status、model_update。evidence_status 仅可从 {evidence_status_options} 中选一个，依次表示直接事实、解释性压缩、推断和未知。不确定就标为 unknown，不能凭修复任务把推断升级为事实。部分支持的条件和局限写进 answer。
 
-如果失败原因指向 Rubric，返回核验后的 `innovation_types` 和完整 `rubric_answers`。按 criterion_id 逐题核对该题的 options，不跨题借用选项，不输出数字分数。
+修复 Rubric 时，若技术类型不变且原题号唯一，`rubric_answers` 只返回需要修正或补齐的题目，每题完整提供 criterion_id、answer 和 evidence。同一题号只能出现一次，逐题核对该题的 options，不跨题借用选项，不输出数字分数。若技术类型需要修正、原题号有重复或不属于本阶段，返回核验后的 `innovation_types` 和该类型完整的 `rubric_answers`。
 
 只有完整 Rubric 明确判断 `current_work_intervention` 为 explanation_or_restatement 或 non_ai_process 时，mental_model 才可以为空对象；这表示纠正错误初筛，不得给科普/制度文章虚构 AI 训练过程。真正的技术机制或贡献尚不确定时，仍须满足原有心智模型契约。
 

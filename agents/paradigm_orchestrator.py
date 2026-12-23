@@ -510,6 +510,10 @@ class ParadigmOrchestrator:
                 # Never "repair" a date inside a paid deep stage/CAS envelope.
                 if isinstance(self.discovery, ParadigmDiscovery):
                     from sources.publication_dates import resolve_origin_dates
+                    retain = getattr(getattr(self, "paper_author_gate", None), "retain_dated_proof", None)
+                    previews = [(item, copy.deepcopy(item)) for item in selected
+                                if callable(retain) and not item.source_revision
+                                and item.evidence_type == EvidenceType.PRIMARY_PAPER]
                     try:
                         stats["publication_date_resolution"] = await asyncio.wait_for(
                             resolve_origin_dates(selected), timeout=min(90, max(_remaining_seconds(deep_deadline), 0.01)))
@@ -517,9 +521,11 @@ class ParadigmOrchestrator:
                         stats["publication_date_resolution"] = {"status": "timed_out"}
                     except Exception as exc:
                         stats["publication_date_resolution"] = {"status": "failed", "error": type(exc).__name__}
-                    # Selection preceded date verification. Retain the actual
-                    # preview revision; never relabel a cached identity or focus
-                    # receipt as a judgment about the newly dated snapshot.
+                    # A timeout may leave some dates resolved. Only reuse a
+                    # proven byline, keeping the original selection revision.
+                    stats["date_verified_byline_reuse"] = sum(
+                        retain(preview, item) for item, preview in previews)
+                    del previews
                     from database.origin_state import source_signature
                     for item in selected:
                         row = getattr(self, "_review_rows", {}).get(item.fingerprint)

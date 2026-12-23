@@ -1702,11 +1702,9 @@ class ParadigmSynthesizer:
                 payload = parse_json_completion(response)
                 if partial_payload:
                     if stage == "paradigm_synthesis_repair":
-                        # A field repair has no primary sources. It cannot rewrite
-                        # the mechanism or grant itself new supporting evidence.
-                        payload = {k: v for k, v in payload.items()
-                                   if k in {"mental_model", "innovation_types", "rubric_answers"}}
-                    payload = _merge_structured_payload(partial_payload, payload)
+                        payload = _merge_synthesis_repair(partial_payload, payload, initial_types)
+                    else:
+                        payload = _merge_structured_payload(partial_payload, payload)
                 partial_payload = payload
                 try:
                     returned_types = payload.get("innovation_types", initial_types)
@@ -2169,6 +2167,45 @@ def _bounded_synthesis_evidence(
             ),
         },
     }
+
+
+def _merge_synthesis_repair(base, patch, initial_types):
+    """A field-only repair has no authority over sources or mechanism claims."""
+    patch = {k: v for k, v in patch.items()
+             if k in {"mental_model", "innovation_types", "rubric_answers"}}
+    merged = _merge_structured_payload(base, patch)
+    previous = base.get("innovation_types", initial_types)
+    current = validate_innovation_types(patch.get("innovation_types", previous))
+    if "rubric_answers" not in patch and "innovation_types" not in patch:
+        return merged
+    # An independently complete replacement may correct an ambiguous original
+    # (duplicate IDs, wrong type, etc.). A delta needs one unambiguous scope.
+    answers = patch.get("rubric_answers")
+    try:
+        validate_model_answers("final", current, answers)
+    except RubricContractError:
+        if (not isinstance(answers, list) or not answers
+                or set(current) != set(validate_innovation_types(previous))):
+            raise
+        original = base.get("rubric_answers")
+        if not isinstance(original, list):
+            raise
+
+        def indexed(rows):
+            result = {}
+            for row in rows:
+                key = row.get("criterion_id") if isinstance(row, dict) else None
+                if not isinstance(key, str) or not key or key in result:
+                    raise RubricContractError("Rubric 修复必须提供唯一、有效的 criterion_id")
+                result[key] = row
+            return result
+
+        combined = indexed(original)
+        combined.update(indexed(answers))
+        # Each replaced row must supply its own evidence. The normal final
+        # validator still checks every ID, option, evidence and missing row.
+        merged["rubric_answers"] = list(combined.values())
+    return merged
 
 
 def _merge_structured_payload(

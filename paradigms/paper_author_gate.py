@@ -7,6 +7,7 @@ import json
 import re
 import time
 from collections import Counter, deque
+from dataclasses import replace
 from html import unescape
 from html.parser import HTMLParser
 from types import SimpleNamespace
@@ -695,6 +696,38 @@ class PaperAuthorGate:
 
     def _key(self, item):
         return _identity(item, self._graph_proof(item))
+
+    def retain_dated_proof(self, preview, item):
+        """Carry a positive byline across the live date lookup, never across editions."""
+        if (preview.source_revision or item.source_revision
+                or item.evidence_type != EvidenceType.PRIMARY_PAPER
+                or not _work_keys(item).get("arxiv")
+                or item.published_at == preview.published_at or not item.published_at
+                or item.raw.get("publication_date_status") != "verified"
+                or item.raw.get("publication_date_source") not in {
+                    "arxiv_submission_history", "arxiv_publication_metadata"}):
+            return False
+        # Use the actual pre-lookup snapshot, not a date asserted by the feed.
+        # The landing page can also supply previously unknown revision history.
+        # Never ignore a change to an already known revision or edition.
+        metadata = {"publication_date_status", "publication_date_source",
+                    "publication_date_precision", "source_published_at"}
+        if not preview.raw.get("arxiv_last_revised_at"):
+            metadata.add("arxiv_last_revised_at")
+
+        def without_dates(source):
+            return replace(source, published_at="", raw={
+                k: v for k, v in source.raw.items() if k not in metadata})
+
+        if without_dates(preview) != without_dates(item):
+            return False
+        proof = self.result(preview)
+        if proof["status"] != "verified" or self.result(item)["status"] != "not_executed":
+            return False
+        # Persist only the author proof under the new key before freezing the
+        # selection. Neither the old source revision nor any judgment is reused.
+        self._save(item, proof)
+        return True
 
     def _legacy_header_key(self, item):
         version = str(item.raw.get("arxiv_id") or "")
