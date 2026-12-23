@@ -6,10 +6,13 @@
 
 | 配置 | 含义 |
 |---|---|
-| `RESEARCH_ARCHIVE_ENABLED`（可选 Variable） | 默认 true；本地收集发现、取材、模型审阅及周报成稿记录，正式 Workflow 用已有 SMTP 寄数据 ZIP。显式 false 暂停，不删除旧数据 |
+| `RESEARCH_ARCHIVE_ENABLED`（Variable） | 默认 true，保存研究记录。显式 false 停止采集，无法完成正常研究归档 |
+| `COS_ARCHIVE_SECRET_ID` / `COS_ARCHIVE_SECRET_KEY`（Secrets） | 仅用于私有归档的腾讯云 CAM 子用户密钥 |
+| `COS_ARCHIVE_REGION`（Variable） | 默认 `ap-shanghai`，须与专用桶地域一致 |
+| `COS_ARCHIVE_BUCKET`（Variable） | 留空使用原邮件流程，填写带 APPID 的完整桶名启用[自动归档](PRIVATE_ARCHIVE.md) |
 | `RESEARCH_ARCHIVE_DIR`（本地） | 专用私人目录，默认 `.private/research_archive`；云端固定映射该路径，不读取同名 Variable |
 
-无需新增 Secret/SMTP 设置；旧 RESEARCH_ARCHIVE_KEY、archive_initialize、archive_feedback 已移除。数据 ZIP 发给现有 SMTP_TO 全部收件人，不上传新增的审阅数据 GitHub 制品。业务 reset_state 不涉及你电脑的本地 master，历史累计/人工标签通过离线 merge 保存，不需回传 GitHub。Smoke/信源检查不寄数据附件；人工偏好不参与生产筛选，不新增模型/付费 API。ZIP 未加密，EMAIL_MAX_ATTACHMENT_BYTES 限制单个附件大小，超出后分片寄送。下载、合并、隐私及失败风险见 [RESEARCH_ARCHIVE.md](RESEARCH_ARCHIVE.md)。
+未配置 COS 时无需新增 Secret。未配置或研究包上传未确认时，普通 ZIP 通过 SMTP_TO 全部收件人留存，超过 EMAIL_MAX_ATTACHMENT_BYTES 时分片。核对收件人访问权限。审阅 ZIP 不进 GitHub 制品，Smoke 和信源检查不寄数据附件。个人反馈仍由离线 merge 管理，详见[研究记录](RESEARCH_ARCHIVE.md)。
 
 本清单描述默认 paradigm/V0 路径，不要求把全部默认参数复制到 GitHub Variables。模型六项字段及云端投递所需 Secrets 配好即可；其余只有需要覆盖默认行为时才显式设置。`config.py` 中 legacy 的 Product Hunt、WeChat、QuantFilter、自建 Feed 参数仍有代码消费者，但不属于 V0 配置，不能把“当前路径不用”误写为全项目死代码。
 

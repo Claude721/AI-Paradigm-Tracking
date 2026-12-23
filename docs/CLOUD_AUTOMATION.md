@@ -146,11 +146,11 @@ one-route-acceptance.yml 默认 3 天，两层合计最多 20 元、无邮件/�
 - paradigm-radar-audit-<run_id>：去敏审计、current_run.log、离线门、Doctor、状态恢复/准备诊断。
 - 本期报告制品：合规 Markdown，报告/邮件失败不丢研究检查点。
 - 独立接口/单路线制品使用各自 namespace，不污染生产状态。
-- 新增审阅数据不再上传 GitHub Artifact：默认 Runner 本地保存 JSON，`mail_reviews` 在研究后独立用现有 SMTP/SMTP_TO 寄送 `research-reviews-<run_id>-<attempt>.zip`。邮件只是数据副本，不是阶段性研究报告；ZIP 未加密，须私人保存。无需归档 Secret 或初始化输入；历史累计和人工反馈由用户电脑上离线 merge 保留，不回传云端。详见 [JSON 留存](RESEARCH_ARCHIVE.md)。
+- `mail_reviews` 在 Runner 内打包研究 ZIP。默认沿用 SMTP，配置 [COS 私有归档](PRIVATE_ARCHIVE.md) 后先上传并回读校验，仅在未确认时寄附件。独立 `weekly-archive.yml` 只申请 contents 和 actions 读权限，主工作流结束后按 run/attempt 补齐状态、报告、审计。每天 06:27（上海时间）重查最近 100 次已结束运行，手动入口只测存储与补收。上游交付与完整归档独立判定。
 
 V0 数据附件还保存发现、取材和周报成稿快照，以及逐路线写作请求和可见回答。审计文件 `review-mail-receipt.json` 的 `replay_stages` 只列已收集的阶段，不含正文。阶段缺失时先核对是否中断或续跑。成稿不证明 SMTP 接受，附件也不能替代状态库。附件可能增加分片，全部分片须保存在同一目录。操作见[独立回放](RESEARCH_ARCHIVE.md#没有本周数据库时回放)。
 
-研究/报告/SMTP 普通失败后仍尝试寄出已捕获样本，再检查留存错误。数据邮件失败不回滚研究或投递，不把已发正式报告标记成未发，也不为归档追加模型调用；如已启用预算自动续跑，还需 mail_reviews 成功。ZIP 超出 EMAIL_MAX_ATTACHMENT_BYTES 时自动拆分寄送，任一分片或收件人失败都会告警。审计中的 logs/review-mail-receipt.json 仅记录摘要、大小、计数与投递结果。Runner 销毁后未寄出数据无法找回，邮件/本地档案是该审阅数据的保存通道；请及时下载并备份。原有三类业务制品及自动续跑的默认关闭状态不变。
+普通失败后仍尝试留存，预算续跑仍要求 mail_reviews 成功。审计回执的 cos_verified 只表示研究 ZIP 已回读，smtp_accepted 只表示附件邮件已被接受。完整归档看对应目录的 COMPLETE.json。研究 ZIP 不上传 GitHub 制品。若 COS 未确认且收到附件，请私下保留所有分片，按指南补件。Runner 销毁后两条通道都未保存的研究原件无法补造。
 
 contents: read；actions: write 只用于已有 outbox 恢复后的新研究或显式授权预算续跑，不推送仓库。checkout 不持久化凭据、不下载无关子模块。各步骤有稳定 id，故障通知区分依赖、配置、状态、研究、SMTP 和上传失败；平台硬取消/Runner 故障不保证后置步骤执行。
 

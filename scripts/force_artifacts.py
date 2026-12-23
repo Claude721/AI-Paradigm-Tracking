@@ -80,7 +80,7 @@ class GitHubArtifacts:
         with self.open(f"/actions/artifacts/{int(artifact['id'])}/zip") as response, Path(destination).open("xb") as output:
             while chunk := response.read(1024 * 1024):
                 size += len(chunk)
-                if size > (4 * 1024 if artifact["name"].startswith("paradigm-radar-v0-state-") else 512) * 1024 * 1024:
+                if size > (4 * 1024 if artifact["name"].startswith(("paradigm-radar-v0-state-", "paradigm-radar-rescue-")) else 512) * 1024 * 1024:
                     raise ValueError("Artifact exceeds the download limit")
                 checksum.update(chunk)
                 output.write(chunk)

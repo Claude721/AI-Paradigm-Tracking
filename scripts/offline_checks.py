@@ -51,6 +51,7 @@ def _safe_environment() -> dict[str, str]:
         "EMAIL_",
         "RESEARCH_",
         "ARCHIVE_",
+        "COS_ARCHIVE_",
         "PRIORITY_",
         "ESTABLISHED_",
         "MONITORED_",

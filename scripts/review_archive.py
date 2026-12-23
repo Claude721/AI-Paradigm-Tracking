@@ -73,13 +73,26 @@ async def mail_archive(directory, output):
                "capture_errors": sum(len(row["errors"]) for row in files.get("capture-status.json", {}).get("runs", {}).values())}
     summary["capture_status_known"] = bool(files.get("capture-status.json", {}).get("runs"))
     summary["replay_stages"] = sorted(row["stage"] for name, row in files.items() if name.startswith("replay/"))
-    from notifications.email_notifier import send_review_archive_email
-    await send_review_archive_email(output, summary)
-    print(json.dumps({"archive_bytes": output.stat().st_size,
-                      "archive_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
-                      "smtp_accepted": True, **summary}, ensure_ascii=False))
+    saved = False
+    if os.environ.get("COS_ARCHIVE_BUCKET"):
+        try:
+            from scripts.cos_archive import store_reviews
+            store_reviews(output)
+            saved = True
+        except Exception:
+            print("::warning::私有存储回读未确认，改用原有审阅附件邮件。", file=sys.stderr)
+    sent = False
+    try:
+        if not saved:
+            from notifications.email_notifier import send_review_archive_email
+            await send_review_archive_email(output, summary)
+            sent = True
+    finally:
+        print(json.dumps({"archive_bytes": output.stat().st_size,
+                          "archive_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                          "cos_verified": saved, "smtp_accepted": sent, **summary}, ensure_ascii=False))
     if summary["capture_errors"] or not summary["capture_status_known"]:
-        raise ArchiveError("Available review data mailed, but capture errors or unknown capture status require inspection")
+        raise ArchiveError("Available review data retained, but capture errors or unknown capture status require inspection")
     return 0
 
 

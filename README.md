@@ -200,9 +200,9 @@ Technical Report 的旧机制索引恢复时逐项复核：可无损解释的历
 | `paradigm-radar-v0-state-<run_id>` | 云端跨周数据库及状态元数据快照 |
 | `paradigm-radar-audit-<run_id>` | 云端审计、配置诊断和执行代码身份 |
 | `.private/research_archive/` | 本地审阅 JSON：含淘汰/留存样本、实际提示词/可见回答及独立人工反馈；不含密钥 |
-| 邮件 `research-reviews-<run_id>-<attempt>.zip` | 正式 Workflow 单独寄送，含发现、取材、模型审阅和周报成稿，可[脱离本周数据库回放](docs/RESEARCH_ARCHIVE.md#没有本周数据库时回放)。不上传新增的审阅数据 GitHub 制品 |
+| `research-reviews-<run_id>-<attempt>.zip` | 已配置时直接写入私有 COS，否则用独立附件邮件。含发现、取材、模型审阅和成稿，可[独立回放](docs/RESEARCH_ARCHIVE.md#没有本周数据库时回放) |
 
-JSON 留存默认开启，不改变研究逻辑、不新增模型调用、不接入训练，**不需要归档 Secret**。Runner 本地收集后用现有 SMTP/收件人独立寄出普通 ZIP，超出单件上限时分片寄送；它不是阶段性研究报告，失败时也尝试寄出已捕获样本。请下载到电脑，用本地 `merge` 累计保存，已有 `feedback.json` 人工标签不被新附件覆盖，原始模型判断不改写。Runner 不会读取你电脑的人工标签；原有业务状态/报告/去敏审计制品保持不变。ZIP 未加密，请私下保存。操作见[本地留存与人工反馈](docs/RESEARCH_ARCHIVE.md)。
+**希望每周只读周报，可按[一次性配置指南](docs/PRIVATE_ARCHIVE.md)接入腾讯云 COS。** 项目在 GitHub Actions 自动保存研究 ZIP、状态、报告及审计，验证通过后写入完成清单，每日补收。无需开机或 Codex。配置前或研究包上传未确认时沿用现有 SMTP 发送普通 ZIP，请私下保留全部分片。研究 ZIP 不进 GitHub 制品，原有三类业务制品可见性不变。个人标注和离线合并见[研究记录与人工反馈](docs/RESEARCH_ARCHIVE.md)。
 
 正常运行从本仓库默认分支恢复经校验的最新健康 V0 快照。没有可用快照时停止，首次部署或明确重建才手动选择 `reset_state=true`。新快照保存数据库摘要、回放清单和已交付的周报正文，旧正文按原始交付回执回填。云端状态、报告、审计制品均保留 90 天，重跑以 `-attempt-N` 区分。2026-10-29的授权清理已是历史操作；后续运行已重新产生状态，2026-11-03又完成一次独立交付状态恢复。正常运行保持`reset_state=false`，不要因旧清理说明再次冷启动。当前证据见[工程状态](docs/PROJECT_HEALTH_REPORT.md)，备份及恢复边界见[云端运维](docs/CLOUD_AUTOMATION.md#显式清空线上状态)。不要提交 `.env`、数据库、日志或生成报告。
 

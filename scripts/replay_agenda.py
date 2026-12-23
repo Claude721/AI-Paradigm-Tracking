@@ -678,7 +678,11 @@ def check_rendered(files, record):
 def review_input(path, stage=None):
     """Load one attempt, never synthesize delivered rows or trust live feedback as a verdict."""
     from research_archive import read_bundle, read_mail_attachment
-    files = read_bundle(read_mail_attachment(path))
+    return review_records(read_bundle(read_mail_attachment(path)), stage)
+
+
+def review_records(files, stage=None):
+    """Validate the frozen discovery window for both recovery and replay."""
     records = [v for name, v in files.items() if name.startswith("replay/")]
     if not records:
         raise ValueError("附件没有发现快照，不能从进入模型的样本推断完整取材池")

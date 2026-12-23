@@ -70,7 +70,7 @@ jobs:
       LLM_ENABLE_THINKING: ${{ vars.LLM_ENABLE_THINKING || 'false' }}
       SMOKE_CHECK_TIMEOUT_SECONDS: ${{ vars.SMOKE_CHECK_TIMEOUT_SECONDS || '30' }}
       LOG_LEVEL: ${{ vars.LOG_LEVEL || 'INFO' }}
-      # JSON 只在 Runner 本地收集，以现有 SMTP 寄出 ZIP，不上传审阅数据制品。
+      # 研究原件只进私有 COS 或原有 SMTP，不上传公开审阅制品。
       RESEARCH_ARCHIVE_ENABLED: ${{ vars.RESEARCH_ARCHIVE_ENABLED || 'true' }}
       RESEARCH_ARCHIVE_DIR: .private/research_archive
       SUB_AGENT_PROVIDER: ${{ vars.SUB_AGENT_PROVIDER }}
@@ -287,6 +287,10 @@ jobs:
           if [ "$SOURCE_PLATFORM_CHECKS" = "true" ]; then audit_args+=(--include-platforms); fi
           python scripts/source_audit.py "${audit_args[@]}" 2>&1 | tee logs/source_audit.log
 
+      - name: 标记本次私有归档请求
+        if: ${{ vars.COS_ARCHIVE_BUCKET != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !inputs.source_check_only && (github.event_name != 'workflow_dispatch' || !inputs.smoke_only) }}
+        run: echo '{"version":1}' > logs/weekly-archive-request.json
+
       - name: 本期有界取材、核验并交付合格研究结论
         id: pipeline
         timeout-minutes: 85
@@ -368,21 +372,32 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-      # 独立数据邮件，不是阶段性研究报告，不改正式报告/outbox；不上传 ZIP。
-      - name: 本轮审阅 JSON 打包并寄送附件
+      - name: 安装独立归档依赖（失败时使用邮件）
+        if: ${{ always() && hashFiles('logs/weekly-archive-request.json') != '' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        run: python -m pip install --target "$RUNNER_TEMP/cos-sdk" -r requirements-archive.txt
+
+      - name: 私有归档研究包，未配置或失败时寄送附件
         id: mail_reviews
         timeout-minutes: 5
         if: ${{ always() && steps.pipeline.outcome != 'skipped' && steps.pipeline.outcome != '' && !inputs.source_check_only && (github.event_name != 'workflow_dispatch' || !inputs.smoke_only) }}
         continue-on-error: true
+        env:
+          COS_ARCHIVE_BUCKET: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.COS_ARCHIVE_BUCKET || '' }}
+          COS_ARCHIVE_REGION: ${{ vars.COS_ARCHIVE_REGION }}
+          COS_ARCHIVE_SECRET_ID: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.COS_ARCHIVE_SECRET_ID || '' }}
+          COS_ARCHIVE_SECRET_KEY: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.COS_ARCHIVE_SECRET_KEY || '' }}
         run: |
           set -o pipefail
+          export PYTHONPATH="$RUNNER_TEMP/cos-sdk"
           python scripts/review_archive.py mail --output .private/mail/research-reviews-${{ github.run_id }}-${{ github.run_attempt }}.zip | tee logs/review-mail-receipt.json
 
       - name: 单独标明留存附件失败（不否决研究周报）
         if: ${{ always() && steps.mail_reviews.outcome == 'failure' }}
         run: |
-          echo "::warning::审阅 JSON 附件未寄送成功，本轮数据留存未完成；研究周报交付状态独立，不将其改写为研究失败。"
-          echo "审阅 JSON 附件寄送失败：本轮留存未完成，请检查 mail_reviews 步骤；已完成的研究周报不受影响。" >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::审阅数据未完整保存，本轮数据留存未完成；研究周报交付状态独立，不将其改写为研究失败。"
+          echo "审阅数据留存检查失败：本轮留存未完成，请检查 mail_reviews 步骤；已完成的研究周报不受影响。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 续投完成后排队本周新研究
         id: continuation
@@ -460,6 +475,7 @@ jobs:
             logs/run_audit_latest.json
             logs/pipeline_result.json
             logs/review-mail-receipt.json
+            logs/weekly-archive-request.json
             logs/smoke_test_latest.json
             logs/source_audit_latest.json
             logs/source_audit_latest.md

@@ -25,6 +25,7 @@ _SOURCE_FILES = (
     "source_audit.py",
     "tavily_protocol.py",
     "requirements.txt",
+    "requirements-archive.txt",
 )
 _DATA_SUFFIXES = {
     "skills": {".md"}, "rubrics": {".json"}, "taxonomy": {".json"},

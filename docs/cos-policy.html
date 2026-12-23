@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>周报归档 · 腾讯云授权策略</title>
+<style>
+* {box-sizing:border-box}
+body {background:#f4f6f8;color:#152c40;font:16px/1.65 system-ui,sans-serif;margin:4vh auto;padding:16px;max-width:820px}
+h1 {font-size:1.55rem;margin:4px 0}
+p {margin:8px 0 18px}
+small {color:#046657;font-weight:700}
+section {background:white;border:1px solid #d6dfe8;border-radius:12px;padding:20px}
+label {display:block;margin-bottom:12px;font-weight:600}
+input,textarea {font:14px/1.6 ui-monospace,monospace;width:100%;padding:9px;border:1px solid #9bb2c2;border-radius:6px}
+textarea {background:#f7fafc}
+button {background:#006052;color:white;font:inherit;border:0;padding:8px 20px;border-radius:8px;cursor:pointer}
+button:disabled {background:#627384}
+output {margin-left:12px;font-size:14px}
+</style>
+<main>
+<small>AI 技术范式雷达　/　离线配置</small>
+<h1>生成腾讯云 CAM 子用户策略</h1>
+<p>只填存储桶完整名称和地域。请勿输入密钥。此页面不联网，也不保存输入。</p>
+<section>
+<label>完整桶名（含系统生成的数字后缀）
+<input id="bucket" autocomplete="off" spellcheck="false" placeholder="例如 radar-weekly-1250000000"></label>
+<label>地域代码<input id="region" value="ap-shanghai" autocomplete="off" spellcheck="false"></label>
+<button id="copy" disabled>复制策略</button><output id="status" aria-live="polite"></output>
+<p>将下方内容粘贴到「访问管理 → 策略 → 新建自定义策略 → 按策略语法创建」。只给专用子用户关联这条策略。</p>
+<textarea readonly rows="17" id="policy" aria-label="授权策略 JSON"></textarea>
+</section>
+<p>策略允许读取该桶的权限和版本设置，以及读写 <code>paradigm-radar/v1/</code> 目录。未授予删除、修改权限或管理其他桶的能力。</p>
+</main>
+<script>
+const el = id => document.getElementById(id);
+function render() {
+  const bucket = el('bucket').value.trim(), region = el('region').value.trim();
+  const match = /^[a-z0-9][a-z0-9-]*-([0-9]+)$/.exec(bucket);
+  el('policy').value = '';
+  el('copy').disabled = true;
+  if (!match || !/^[a-z]+-[a-z0-9-]+$/.test(region)) {
+    el('status').textContent = '请核对完整桶名及地域代码';
+    return;
+  }
+  const resource = 'qcs::cos:' + region + ':uid/' + match[1] + ':' + bucket;
+  el('policy').value = JSON.stringify({version:'2.0',statement:[
+    {effect:'allow',action:['cos:GetBucketACL','cos:GetBucketPolicy','cos:GetBucketVersioning'],resource:[resource+'/*']},
+    {effect:'allow',action:['cos:PutObject','cos:GetObject','cos:HeadObject'],resource:[resource+'/paradigm-radar/v1/*']}
+  ]},null,2);
+  el('copy').disabled = false;
+  el('status').textContent = '已生成';
+}
+el('bucket').oninput = el('region').oninput = render;
+el('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(el('policy').value);
+    el('status').textContent = '已复制';
+  } catch {
+    el('policy').select();
+    el('status').textContent = '已选中，请用键盘复制';
+  }
+};
+render();
+</script>
+</html>
